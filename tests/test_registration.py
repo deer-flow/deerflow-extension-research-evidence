@@ -1,4 +1,4 @@
-"""The starter remains inert. All B0 probes live outside the distribution."""
+"""Capture requires operator opt-in. B0 probes stay outside the distribution."""
 
 from deerflow.extensions import loader
 
@@ -14,7 +14,7 @@ def test_disabled_extension_does_not_resolve_entry_point(monkeypatch):
     assert not diagnostics and not loaded.needs_task_store
 
 
-def test_loader_does_not_install_test_probes():
+def test_unconfigured_loader_keeps_capture_off():
     spec = loader.ExtensionSpec(use=ENTRY, required=True)
     loaded, diagnostics = loader.load_extensions([spec])
     assert not diagnostics
@@ -22,3 +22,16 @@ def test_loader_does_not_install_test_probes():
     assert not loaded.middleware_contributors
     assert not loaded.task_lifecycle and not loaded.routers and not loaded.services
     assert not loaded.knowledge_providers
+
+
+def test_operator_enable_registers_only_session_actions(tmp_path):
+    spec = loader.ExtensionSpec(use=ENTRY, required=True, config={"enabled": True, "storage_dir": str(tmp_path)})
+    loaded, diagnostics = loader.load_extensions([spec])
+    assert not diagnostics and loaded.needs_task_store
+    assert len(loaded.middleware_contributors) == len(loaded.task_lifecycle) == len(loaded.services) == 1
+    assert not loaded.routers and not loaded.knowledge_providers
+    [(_, plugin)] = loaded.plugins
+    assert plugin.namespace == "research-evidence" and not plugin.tools
+    assert [action.name for action in plugin.backend] == ["start_study", "get_study", "cancel_study"]
+    assert set(plugin.frontend.files) == {"index.mjs", "study.css"}
+    assert not list(tmp_path.iterdir())
