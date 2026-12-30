@@ -1,5 +1,5 @@
 # Reviewed host policy for ordinary CI, version candidates and release tags.
 # Prefer an exact stable tag or full upstream development commit.
-host_ref = "v2.2.0"
+host_ref = "9e30379a5581e3fa4c3b468732de9edc9f1b3ddb"
 required_stable_refs = []
 # Optional: release_check = true requires .github/scripts/release-check.sh.
