@@ -291,6 +291,23 @@ def _ordered_quantities(text, matches, scope):
     return matches if 0 in baseline_positions else matches[::-1], ""
 
 
+def _agree(body, cell):
+    """Compare two renderings at shared precision. Never change the report's own precision."""
+    if body.operation != cell.operation:
+        return False
+    scale = 10 ** min(body.precision, cell.precision)
+
+    def rounded(s):
+        number = value(s.claimed)
+        if number is None:
+            return None
+        if s.direction:
+            number = abs(number) * s.direction
+        return round(number * scale)
+
+    return rounded(body) == rounded(cell)
+
+
 def draft(occurrence, scope):
     """Read only reported tokens. Never fill missing operands from evidence."""
     text = occurrence.text
@@ -298,20 +315,8 @@ def draft(occurrence, scope):
     statement = _statement(text)
     reported = _statement(calculation)
     reason = ""
-    if statement and reported:
-
-        def signed(s):
-            parsed = value(s.claimed)
-            if parsed is None:
-                return None
-            return abs(parsed) * s.direction if s.direction else parsed
-
-        if (
-            statement.operation != reported.operation
-            or signed(statement) != signed(reported)
-            or statement.precision != reported.precision
-        ):
-            reason = "table_body_conflict"
+    if statement and reported and not _agree(statement, reported):
+        reason = "table_body_conflict"
     if not statement:
         statement = reported or Statement("none")
     matches = list(QUANTITY.finditer(text))

@@ -422,6 +422,7 @@ def test_cannot_compare_minutes_and_kilograms():
         "decreased from 10 minutes to 8 minutes, a reduction of 20%",
         "fell to 8 minutes, down from 10 minutes, a decrease of 20%",
         "went from 10 minutes to 8 minutes, a 20% reduction",
+        "went from 10 minutes to 8 minutes, a 20% drop",
         "was 8 minutes after, compared with 10 minutes before, a decline of 20%",
         "fell to 8 minutes from 10 minutes, a reduction of 2 minutes",
     ],
@@ -448,3 +449,27 @@ def test_role_resolution_never_uses_the_source_to_pick_an_order():
         [r] = run(report("甲组平均响应时间" + body))["records"]
         assert r["draft_arithmetic"] == "not_checkable" and not r["findings"]
         assert set(r["gaps"]) & {"ambiguous_inputs", "period_conflict"}
+
+
+@pytest.mark.parametrize(
+    "body, cell, conflict",
+    [
+        ("20", "−20.0", False),
+        ("20.00", "-20", False),
+        ("20", "-20.5", False),
+        ("20", "-19.5", False),
+        ("20.0", "-20.05001", True),
+        ("20", "-20.51", True),
+        ("20", "+20.0", True),
+        ("20", "-21", True),
+    ],
+)
+def test_table_agreement_uses_shared_precision_without_changing_the_report(body, cell, conflict):
+    sentence = f"甲组平均响应时间由第1周的10分钟降至第2周的8分钟，下降{body}%。"
+    markdown = report(sentence, calculation=f"baseline=10 minutes; current=8 minutes; change={cell}%")
+    [r] = run(markdown)["records"]
+    assert r["precision"] == len(body.partition(".")[2])
+    assert markdown[slice(*r["inputs"]["claimed"])] == body
+    assert ("table_body_conflict" in r["gaps"]) == conflict
+    assert r["draft_arithmetic"] == "match" and not r["findings"]
+    assert r["source_arithmetic"] == ("not_checkable" if conflict else "match")

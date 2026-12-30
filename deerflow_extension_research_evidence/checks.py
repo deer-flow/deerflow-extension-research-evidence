@@ -10,7 +10,7 @@ from .arithmetic import Outcome, compute, unit, value
 from .bindings import candidates, eligible, locate
 from .claims import draft, norm, parse, scope_for
 
-RULES = "claims-v2"
+RULES = "claims-v3"
 INSTRUCTION = """For calculations include the exact report sentence in a Markdown table with columns
 Claim ID and text | Type | Scope | Source, locator and exact passage | Relation | Calculation | Excerpt check and evidence gap.
 Use "C1 · sentence", type calculation, scope "subject; metric; baseline period; current period; unit" using exact labels.
