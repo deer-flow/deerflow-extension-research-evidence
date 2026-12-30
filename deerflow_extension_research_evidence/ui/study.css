@@ -1,0 +1,101 @@
+section {
+  max-width: 42rem;
+  margin: 2rem auto;
+  padding: 0 1.25rem;
+  font:
+    15px/1.55 system-ui,
+    sans-serif;
+}
+span,
+output {
+  font-weight: 650;
+  color: light-dark(#056b5b, #79dec8);
+}
+h1 {
+  margin: 0.3rem 0;
+  letter-spacing: -0.03em;
+  font-size: 1.85rem;
+}
+h2,
+legend {
+  font-weight: 600;
+  font-size: 1rem;
+}
+p {
+  margin: 0.35rem 0 1rem;
+}
+fieldset,
+aside,
+select,
+textarea {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 0.75rem;
+  padding: 1rem;
+  margin: 0;
+}
+#history {
+  margin-bottom: 1.25rem;
+}
+select {
+  width: 100%;
+  padding: 0.6rem;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+}
+label,
+small {
+  display: block;
+  margin: 0.4rem 0;
+}
+.question {
+  margin: 1.25rem 0;
+  font-weight: 600;
+}
+textarea {
+  margin-top: 0.4rem;
+  color: inherit;
+  background: transparent;
+  box-sizing: border-box;
+  width: 100%;
+  font: 400 15px/1.5 system-ui;
+  resize: vertical;
+}
+input {
+  accent-color: #06745f;
+}
+small {
+  opacity: 0.8;
+}
+button {
+  margin: 0.8rem 0.5rem 0 0;
+  padding: 0.55rem 0.95rem;
+  font: inherit;
+  font-weight: 550;
+  border-radius: 0.5rem;
+  background: #056b5b;
+  border: 0;
+  color: white;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+aside {
+  margin-top: 1.5rem;
+}
+aside h2 {
+  margin: 0 0 0.4rem;
+}
+#cancel,
+#erase,
+#delete {
+  background: #98442b;
+}
+#confirm {
+  margin-top: 1rem;
+}
+[role="alert"] {
+  color: light-dark(#a53b12, #ffc0a1);
+}

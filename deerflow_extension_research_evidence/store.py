@@ -1,0 +1,305 @@
+"""Private ledger. A single executor owns the connection and all transactions."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import uuid4
+
+from deerflow_extension_api import AgentRunError
+
+from .selection import FIXTURE, PASSAGES, SOURCE_DIGEST
+
+MAX_ACTIVE = 16
+RETENTION = 24 * 3600
+PAGE_SIZE = 20
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS studies (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    execution_key TEXT NOT NULL UNIQUE, fixture TEXT NOT NULL, source_digest TEXT NOT NULL,
+    selected TEXT NOT NULL, expires INTEGER NOT NULL,
+    thread TEXT, path TEXT, incarnation TEXT, run TEXT, task TEXT,
+    acknowledged INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+    run_status TEXT NOT NULL DEFAULT 'pending', capture_status TEXT NOT NULL DEFAULT 'pending',
+    UNIQUE(owner, request), UNIQUE(thread, incarnation, run, task)
+);
+CREATE TABLE IF NOT EXISTS observations (
+    study TEXT REFERENCES studies(id) ON DELETE CASCADE,
+    message TEXT NOT NULL, digest TEXT, transforms TEXT NOT NULL, status TEXT NOT NULL,
+    PRIMARY KEY(study, message)
+);
+CREATE INDEX IF NOT EXISTS study_owner ON studies(owner);
+CREATE TABLE IF NOT EXISTS fragments (
+    study TEXT, message TEXT, ordinal INTEGER NOT NULL, selector TEXT NOT NULL,
+    excerpt TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(study, message, ordinal),
+    FOREIGN KEY(study,message) REFERENCES observations(study,message) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS gaps (
+    study TEXT REFERENCES studies(id) ON DELETE CASCADE, reason TEXT NOT NULL,
+    PRIMARY KEY(study, reason)
+);
+"""
+
+
+def unavailable():
+    return AgentRunError(404, "Study unavailable")
+
+
+class Store:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="evidence")
+
+    async def call(self, method, *args):
+        return await asyncio.get_running_loop().run_in_executor(self.writer, method, *args)
+
+    def open(self):
+        import fcntl
+
+        root = self.directory
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.is_symlink() or root.stat().st_mode & 0o077:
+            raise ValueError("Use a private storage_dir with mode 0700")
+        # Never let a second worker recover another worker's live admissions.
+        self.lock = (root / "worker.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            key = root / "fingerprint.key"
+            if not key.exists():
+                with key.open("xb") as stream:
+                    stream.write(os.urandom(32))
+            key.chmod(0o600)
+            self.secret = key.read_bytes()
+            if len(self.secret) != 32:
+                raise ValueError("Invalid study key")
+            self.db = sqlite3.connect(root / "studies.sqlite3", timeout=2)
+            (root / "studies.sqlite3").chmod(0o600)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA secure_delete=ON")
+            self.db.executescript(SCHEMA)
+            self.expire()
+            with self.db:
+                self.db.execute("""INSERT OR IGNORE INTO gaps SELECT id,'restart_gap'
+                    FROM studies WHERE capture_status='pending'""")
+                self.db.execute("""UPDATE studies SET capture_status='incomplete',
+                    run_status=CASE WHEN acknowledged=0 THEN 'admission_unknown' ELSE run_status END
+                    WHERE capture_status='pending'""")
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        if hasattr(self, "db"):
+            self.db.close()
+        if hasattr(self, "lock"):
+            self.lock.close()
+
+    def expire(self):
+        with self.db:
+            self.db.execute("DELETE FROM studies WHERE expires<=?", (time.time(),))
+
+    def reap(self, active, lifetime):
+        """Recover stale reservations even if the action's cleanup write failed."""
+        cutoff = time.time() + RETENTION - lifetime
+        stale = self.db.execute(
+            "SELECT id FROM studies WHERE capture_status='pending' AND expires<=?", (cutoff,)
+        ).fetchall()
+        for (study,) in stale:
+            if study not in active:
+                self.finish(study, "unknown", "incomplete", {"admission_unknown"})
+
+    def reserve(self, study, owner, request, question, selected):
+        payload = json.dumps([FIXTURE, question, selected], ensure_ascii=False).encode()
+        fingerprint = hmac.new(self.secret, payload, "sha256").hexdigest()
+        with self.db:
+            old = self.db.execute("SELECT * FROM studies WHERE owner=? AND request=?", (owner, request)).fetchone()
+            if old:
+                if old["expires"] <= time.time() or not hmac.compare_digest(old["fingerprint"], fingerprint):
+                    raise AgentRunError(409, "request_conflict")
+                return old["id"], None
+            # Count pending admissions too, before creating threads or importing files.
+            active = self.db.execute("SELECT count(*) FROM studies WHERE capture_status='pending'").fetchone()[0]
+            if active >= MAX_ACTIVE:
+                raise AgentRunError(429, "Study capacity reached")
+            key = uuid4().hex
+            self.db.execute(
+                """INSERT INTO studies
+                (id,owner,request,fingerprint,execution_key,fixture,source_digest,selected,expires)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    study,
+                    owner,
+                    request,
+                    fingerprint,
+                    key,
+                    FIXTURE,
+                    SOURCE_DIGEST,
+                    json.dumps(selected),
+                    int(time.time()) + RETENTION,
+                ),
+            )
+            return study, key
+
+    def prepare(self, study, thread, path):
+        with self.db:
+            return (
+                self.db.execute(
+                    """UPDATE studies SET thread=?,path=? WHERE id=? AND thread IS NULL
+                AND capture_status='pending' AND cancelled=0""",
+                    (thread, path, study),
+                ).rowcount
+                == 1
+            )
+
+    def bind(self, study, thread, run, task=None):
+        # The callback sets task, the action sets acknowledged. Either can arrive first.
+        with self.db:
+            return (
+                self.db.execute(
+                    """UPDATE studies SET run=?, task=COALESCE(task, ?),
+                acknowledged=MAX(acknowledged, ?)
+                WHERE id=? AND thread=? AND (run IS NULL OR run=?)
+                AND (capture_status='pending' OR (cancelled=1 AND ? IS NULL))
+                AND (task IS NULL OR ? IS NULL OR task=?)""",
+                    (run, task, int(task is None), study, thread, run, task, task, task),
+                ).rowcount
+                == 1
+            )
+
+    def read(self, owner, study):
+        row = self.db.execute(
+            "SELECT * FROM studies WHERE owner=? AND id=? AND expires>?", (owner, study, time.time())
+        ).fetchone()
+        if row is None:
+            raise unavailable()
+        reasons = [r[0] for r in self.db.execute("SELECT reason FROM gaps WHERE study=? ORDER BY reason", (study,))]
+        count = self.db.execute("SELECT COUNT(DISTINCT selector) FROM fragments WHERE study=?", (study,)).fetchone()[0]
+        return {
+            "study_id": study,
+            "thread_id": row["thread"],
+            "run_id": row["run"],
+            "run_status": row["run_status"],
+            "capture_status": row["capture_status"],
+            "selected_count": len(json.loads(row["selected"])),
+            "covered_count": count,
+            "reason_codes": reasons,
+            "expires_at": row["expires"],
+            "verification_status": "unverified",
+        }
+
+    def recent(self, owner, before):
+        # Keep host identifiers, passages and coverage behind the run access check.
+        rows = self.db.execute(
+            """SELECT id AS study_id,capture_status,expires AS expires_at FROM studies
+            WHERE owner=? AND expires>? AND
+            (? IS NULL OR rowid < (SELECT rowid FROM studies WHERE owner=? AND id=?))
+            ORDER BY rowid DESC LIMIT ?""",
+            (owner, time.time(), before, owner, before, PAGE_SIZE + 1),
+        ).fetchall()
+        return {"items": [dict(row) for row in rows[:PAGE_SIZE]], "has_more": len(rows) > PAGE_SIZE}
+
+    def _clear(self, owner, study, *, delete_only=False):
+        """Erase excerpts and seal against late writers in one owner-scoped transaction."""
+        with self.db:
+            view = self.read(owner, study)
+            if view["capture_status"] == "deleted":
+                return view
+            if delete_only and view["capture_status"] not in ("complete", "partial"):
+                raise AgentRunError(409, "No completed capture to delete")
+            status = "deleted" if delete_only else "cancelled"
+            self.db.execute(
+                "UPDATE studies SET cancelled=?,capture_status=? WHERE id=? AND owner=?",
+                (int(not delete_only), status, study, owner),
+            )
+            self.db.execute("DELETE FROM observations WHERE study=?", (study,))
+            self.db.execute("DELETE FROM gaps WHERE study=?", (study,))
+            self.db.execute("INSERT INTO gaps VALUES (?, ?)", (study, status))
+            return self.read(owner, study)
+
+    def cancel(self, owner, study):
+        return self._clear(owner, study)
+
+    def delete_excerpts(self, owner, study):
+        return self._clear(owner, study, delete_only=True)
+
+    def finish(self, study, run_status, status, reasons, capture=None):
+        """Seal once. Only a reauthorized, stopped admission may supply a batch."""
+        with self.db:
+            row = self.db.execute(
+                """SELECT * FROM studies WHERE id=? AND capture_status='pending'
+                AND cancelled=0 AND expires>?""",
+                (study, time.time()),
+            ).fetchone()
+            if row is None:
+                return
+            incarnation = None
+            if capture is not None and time.monotonic() >= capture.deadline:
+                capture = None
+                status = "over_budget"
+                reasons = reasons | {"over_budget"}
+            if capture is not None:
+                info = capture.info
+                if not (
+                    capture.closed
+                    and capture.incarnation
+                    and row["acknowledged"]
+                    and (row["thread"], row["run"], row["task"]) == (info.thread_id, info.run_id, info.task_id)
+                    and row["path"] == capture.selection.path
+                    and run_status == "success"
+                    and tuple(json.loads(row["selected"])) == capture.selection.selected
+                ):
+                    raise ValueError("Unconfirmed binding")
+                incarnation = capture.incarnation
+                reasons = reasons | capture.reasons
+                covered = set()
+                for message in capture.conflicts:
+                    self.db.execute("INSERT INTO observations VALUES(?,?,NULL,'[]','conflict')", (study, message))
+                for message, item in capture.pending.items():
+                    outcome = "truncated" if item.transforms else "complete" if item.excerpts else "no_match"
+                    self.db.execute(
+                        "INSERT INTO observations VALUES(?,?,?,?,?)",
+                        (study, message, item.digest, json.dumps(item.transforms), outcome),
+                    )
+                    for selector, text in item.excerpts:
+                        covered.add(selector)
+                        self.db.execute(
+                            "INSERT INTO fragments VALUES(?,?,?,?,?,?)",
+                            (
+                                study,
+                                message,
+                                PASSAGES[selector],
+                                selector,
+                                text,
+                                hashlib.sha256(text.encode()).hexdigest(),
+                            ),
+                        )
+                if covered == set(capture.selection.selected):
+                    # Incidental reads cannot leave a selected passage missing. Keep
+                    # integrity and collector failures such as conflicting identities.
+                    reasons -= {"no_match", "truncated", "tool_error", "partial_result", "unknown_status"}
+                    status = "partial" if reasons else "complete"
+                elif covered:
+                    status = "partial"
+                    reasons.add("missing_selection")
+                elif "identity_conflict" in reasons:
+                    status = "conflict"
+                elif "over_budget" in reasons:
+                    status = "over_budget"
+                elif "truncated" in reasons:
+                    status = "truncated"
+                elif reasons & {"tool_error", "parse_error", "collector_error"}:
+                    status = "failed"
+                else:
+                    status = "no_match" if reasons <= {"no_match"} else "incomplete"
+            self.db.executemany("INSERT OR IGNORE INTO gaps VALUES (?,?)", [(study, r) for r in reasons])
+            self.db.execute(
+                "UPDATE studies SET run_status=?,capture_status=?,incarnation=? WHERE id=?",
+                (run_status, status, incarnation, study),
+            )

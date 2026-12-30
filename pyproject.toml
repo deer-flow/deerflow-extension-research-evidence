@@ -1,12 +1,17 @@
 [project]
 name = "deerflow-extension-research-evidence"
 version = "0.1.0"
-description = "A DeerFlow extension"
+description = "Opt-in research evidence capture for DeerFlow"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["deerflow-extension-api>=0.2,<0.3"]
+dependencies = [
+    "deerflow-extension-api>=0.2.16,<0.3",
+    "langchain>=1.3,<2",
+    "langchain-core>=1,<2",
+    "langgraph>=1.2.9,<1.3",
+]
 
 [project.entry-points."deerflow.extensions"]
 research-evidence = "deerflow_extension_research_evidence:install"

@@ -1,0 +1,188 @@
+// Browser contract tests. The Gateway suite separately exercises the live actions.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { chromium, expect } = require("@playwright/test");
+
+const assets =
+  process.env.B1_UI_DIR ||
+  path.join(__dirname, "../deerflow_extension_research_evidence/ui");
+for (const locale of ["zh-CN", "en-US"]) {
+  test(`one-run consent, polling and cancellation in ${locale}`, async (t) => {
+    const browser = await chromium.launch({
+      channel: process.env.B1_CHROME_CHANNEL,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({
+      viewport: { width: locale === "zh-CN" ? 390 : 960, height: 830 },
+    });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("**/*", (route) => {
+      const file = new URL(route.request().url()).pathname.slice(1);
+      if (!file)
+        return route.fulfill({
+          contentType: "text/html",
+          body: "<main></main>",
+        });
+      if (["index.mjs", "study.css"].includes(file))
+        return route.fulfill({
+          path: path.join(assets, file),
+          contentType: file.endsWith(".css") ? "text/css" : "text/javascript",
+        });
+      return route.abort();
+    });
+    await page.goto("https://sample.invalid/");
+    await page.evaluate(async (locale) => {
+      const { default: plugin } = await import("/index.mjs");
+      const root = document.createElement("div");
+      document
+        .querySelector("main")
+        .attachShadow({ mode: "open" })
+        .append(root);
+      window.actions = [];
+      let attempts = 0;
+      const studies = new Map();
+      let cancels = 0;
+      window.mountStudy = () =>
+        plugin.surfaces[0].mount(root, {
+          locale,
+          signal: new AbortController().signal,
+          settings: { enabled: true },
+          async openConversation(id) {
+            window.opened = id;
+          },
+          async callBackend(name, payload) {
+            actions.push({ name, payload });
+            if (name === "list_studies")
+              return {
+                items: [...studies.values()].map(
+                  ({ study_id, capture_status, expires_at }) => ({
+                    study_id,
+                    capture_status,
+                    expires_at,
+                  }),
+                ),
+                has_more: false,
+              };
+            if (name === "start_study" && ++attempts === 1)
+              throw new Error("dropped acknowledgement");
+            if (name === "get_study" && window.threadDeleted)
+              throw new Error("unavailable");
+            const id = payload.study_id ?? "study-" + attempts;
+            const status = {
+              start_study: "pending",
+              get_study: window.completed ? "complete" : "partial",
+              cancel_study: "cancelled",
+              delete_excerpts: "deleted",
+            }[name];
+            const response = {
+              study_id: id,
+              thread_id: "t",
+              capture_status: status,
+              run_status: status === "cancelled" ? "running" : "success",
+              selected_count: 2,
+              covered_count:
+                status === "complete" ? 2 : status === "partial" ? 1 : 0,
+              expires_at: 1900000000,
+              reason_codes: status === "partial" ? ["truncated"] : [],
+            };
+            if (name === "cancel_study")
+              response.host_cancel =
+                ++cancels === 1 ? "unconfirmed" : "stopped";
+            studies.set(id, response);
+            return response;
+          },
+        });
+      window.component = window.mountStudy();
+    }, locale);
+    const opt = page.locator("[name=opt]");
+    const start = page.locator("[type=submit]");
+    await page.locator("textarea").fill("Compare the quarters");
+    for (const value of ["q1", "q2"])
+      await page.locator(`[value=${value}]`).check();
+    await expect(start).toBeDisabled();
+    await expect(opt).not.toBeChecked();
+    await opt.check();
+    await start.click();
+    await expect(page.getByRole("alert")).not.toBeEmpty();
+    await start.click();
+    await expect(opt).not.toBeChecked();
+    await expect(page.locator("output")).toContainText("1 / 2");
+    await expect(page.locator("#reason")).toContainText(
+      locale === "zh-CN" ? "截断" : "Truncated",
+    );
+    const calls = await page.evaluate(() =>
+      window.actions.filter((a) => a.name === "start_study"),
+    );
+    assert.deepEqual(calls[0], calls[1]);
+    assert.deepEqual(calls[0].payload.selected, ["q1", "q2"]);
+    assert.equal(calls[0].payload.opt_in, true);
+    await page.locator("#open").click();
+    assert.equal(await page.evaluate(() => window.opened), "t");
+    await expect(page.locator("#delete")).toBeVisible();
+    // A completed study survives navigation. Removing the host thread blocks
+    // its details but must leave the local deletion control available.
+    await page.evaluate(() => {
+      window.completed = true;
+      window.component.dispose();
+      window.component = window.mountStudy();
+    });
+    await page.locator("#recent").selectOption("study-2");
+    await expect(page.locator("output")).toContainText("2 / 2");
+    await page.locator("#delete").click();
+    await page.locator("#keep").click();
+    assert.ok(
+      await page.evaluate(
+        () => !actions.some((a) => a.name === "delete_excerpts"),
+      ),
+    );
+    await page.evaluate(() => {
+      window.threadDeleted = true;
+      window.component.dispose();
+      window.component = window.mountStudy();
+    });
+    await page.locator("#recent").selectOption("study-2");
+    await expect(page.getByRole("alert")).not.toBeEmpty();
+    await page.locator("#delete").click();
+    await page.locator("#erase").click();
+    await expect(page.locator("output")).toContainText(
+      locale === "zh-CN" ? "已删除" : "deleted",
+    );
+    await expect(page.locator("#delete")).toBeHidden();
+    assert.deepEqual(
+      await page.evaluate(() =>
+        actions.filter((a) => a.name === "delete_excerpts"),
+      ),
+      [{ name: "delete_excerpts", payload: { study_id: "study-2" } }],
+    );
+    await page.evaluate(() => {
+      window.threadDeleted = false;
+    });
+    await page.locator("textarea").fill("A new study");
+    await page.locator("[value=q1]").check();
+    await opt.check();
+    await start.click();
+    await page.locator("#cancel").click();
+    await expect(page.locator("output")).toContainText(
+      locale === "zh-CN" ? "取消" : "cancelled",
+    );
+    await expect(page.locator("#cancel")).toContainText(
+      locale === "zh-CN" ? "重试" : "Retry",
+    );
+    await page.locator("#cancel").click();
+    await expect(page.locator("#cancel")).toBeHidden();
+    const stops = await page.evaluate(() =>
+      actions.filter((a) => a.name === "cancel_study"),
+    );
+    assert.equal(stops.length, 2);
+    assert.deepEqual(stops[0].payload, stops[1].payload);
+    assert.equal(
+      await page.evaluate(() => document.body.scrollWidth <= innerWidth),
+      true,
+    );
+    await page.evaluate(() => window.component.dispose());
+    await expect(page.locator("section")).toHaveCount(0);
+    assert.deepEqual(errors, []);
+  });
+}
