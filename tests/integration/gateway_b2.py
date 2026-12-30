@@ -77,7 +77,16 @@ class Reader(ScriptedModel):
                 msg = call("read_file", path=path, **bounds)
                 msg.tool_calls[0]["id"] = f"source-{i}"
                 reads.append(msg)
+            if self.mode == "appended":
+                extra = call("read_file", path=self.paths[0], start_line=7, end_line=7)
+                extra.tool_calls[0]["id"] = "appended"
+                reads.append(extra)
             self.responses = reads + [AIMessage(content="Draft says 10 to 6, down 40%.")]
+        elif self.mode == "appended" and self.reads == 1:
+            [(thread,)] = rows("SELECT thread FROM studies WHERE capture_status='pending'")
+            target = get_paths().sandbox_uploads_dir(thread, user_id=self.owner) / Path(self.paths[0]).name
+            assert target.read_bytes() == WEEKLY.encode()
+            target.write_bytes((WEEKLY + "Appended line\n").encode())
         self.reads += 1
         return super()._generate(messages, *args, **kwargs)
 
@@ -91,7 +100,8 @@ def run(client, owner, mode, files):
         view = wait_for(client, ref)
         assert view["run_status"] == "success", view
         assert action(client, "start_study", payload) == view
-    assert model.reads == len(files) + 1 and len(model.observed) == len(files)
+    reads = len(files) + int(mode == "appended")
+    assert model.reads == reads + 1 and len(model.observed) == reads
     assert view["replay_status"] == "access_unverifiable" and view["verification_status"] == "unverified"
     print(
         mode,
@@ -174,6 +184,11 @@ def exercise(client, mode):
     assert "missing_header" in view["reason_codes"]
     view, _ = run(client, owner, "replaced", [(raw, [ROW])])
     assert view["capture_status"] == "conflict" and not view["covered_count"]
+    view, model = run(client, owner, "appended", [(raw, [ROW])])
+    assert "甲组" in json.loads(model.observed["source-0"])["content"]
+    assert "Appended line" in json.loads(model.observed["appended"])["content"]
+    assert view["capture_status"] == "conflict" and "revision_conflict" in view["reason_codes"]
+    assert not rows("SELECT * FROM source_fragments WHERE study=?", view["study_id"])
     data = raw + b" " * (2 * 1024 * 1024 - len(raw))
     view, _ = run(client, owner, "maximum", [(data, [ROW])] * 4)
     assert view["covered_count"] == 8

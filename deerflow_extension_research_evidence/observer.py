@@ -13,7 +13,7 @@ from langchain_core.messages import RemoveMessage, ToolMessage, convert_to_messa
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
-from .positions import MAX_EXCERPT, MAX_TARGETS, MAX_SCAN, Match, Window, match_read
+from .positions import MAX_EXCERPT, MAX_SCAN, MAX_TARGETS, Match, Window, match_read
 from .selection import Selection
 from .sources import Batch
 
@@ -208,7 +208,10 @@ class Capture:
             self._reject(msg.id, "tool_error")
             return
         if isinstance(self.selection, Batch):
-            source, _ = window
+            source, bounds = window
+            if bounds is None and status != "success":
+                self._reject(msg.id, "scope_mismatch")
+                return
             mark = msg.additional_kwargs.get("deerflow_read_mark")
             # Even an unreadably large result can supply evidence of a revision conflict.
             if isinstance(mark, dict) and (
@@ -216,6 +219,9 @@ class Capture:
             ):
                 self.incarnation = incarnation
                 self._quarantine(source.id, msg.id)
+                return
+            if bounds is None:
+                self._reject(msg.id, "scope_mismatch")
                 return
         if status != "success":
             self._reject(msg.id, "partial_result" if status == "partial_success" else "unknown_status")

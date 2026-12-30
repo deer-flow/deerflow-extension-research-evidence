@@ -187,30 +187,107 @@ for (const locale of ["zh-CN", "en-US"]) {
   });
 }
 
+async function uploadPage(t, locale) {
+  const browser = await chromium.launch({
+    channel: process.env.B1_CHROME_CHANNEL,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({
+    viewport: { width: locale === "zh-CN" ? 390 : 960, height: 830 },
+  });
+  await page.route("**/*", (route) => {
+    const name = new URL(route.request().url()).pathname.slice(1);
+    if (!name)
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<main></main>",
+      });
+    if (["index.mjs", "uploads.mjs", "study.css"].includes(name))
+      return route.fulfill({
+        path: path.join(assets, name),
+        contentType: name.endsWith("css") ? "text/css" : "text/javascript",
+      });
+    return route.abort();
+  });
+  await page.goto("https://sample.invalid/");
+  return page;
+}
+
 for (const locale of ["zh-CN", "en-US"]) {
+  test(`rejected uploads can be edited, retried or closed in ${locale}`, async (t) => {
+    const page = await uploadPage(t, locale);
+    await page.evaluate(async (locale) => {
+      const { default: plugin } = await import("/index.mjs");
+      window.begins = 0;
+      window.discards = [];
+      window.pageView = plugin.surfaces[0].mount(
+        document.querySelector("main").attachShadow({ mode: "open" }),
+        {
+          settings: { controlled_uploads: true },
+          locale,
+          signal: new AbortController().signal,
+          async callBackend(name, payload) {
+            if (name === "list_studies") return { items: [] };
+            if (name === "discard_upload") {
+              discards.push(payload.batch_id);
+              if (discards.length === 1)
+                await new Promise((resolve) => {
+                  window.release = resolve;
+                });
+              return { discarded: true };
+            }
+            if (name === "begin_upload")
+              return { batch_id: String(++window.begins), source_ids: ["one"] };
+            if (name === "append_upload_chunk") return { next_index: 1 };
+            if (name === "seal_upload") {
+              if (begins === 2) throw Error("Plugin action unavailable (422)");
+              return {};
+            }
+            if (name === "start_study") {
+              if (begins === 3) throw Error("Plugin action unavailable (404)");
+              if (begins === 4) throw Error("Plugin action unavailable (429)");
+              throw Error("Lost response");
+            }
+            throw Error(name);
+          },
+        },
+      );
+    }, locale);
+    await page.locator("#use-files").check();
+    await page.locator("#files").setInputFiles({
+      name: "retry.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("sample"),
+    });
+    await page.locator(".text").click();
+    const question = page.locator("[name=question]");
+    const start = page.locator("[type=submit]");
+    await question.fill("Original");
+    await page.locator("[name=opt]").check();
+    await start.click();
+    await expect(start).toBeEnabled();
+    await question.fill("Edited");
+    await start.click();
+    assert.deepEqual(await page.evaluate(() => [begins, discards]), [1, ["1"]]);
+    await page.evaluate(() => window.release());
+    for (let n = 2; n <= 4; n++) {
+      await expect(start).toBeEnabled();
+      assert.equal(await page.evaluate(() => discards.length), n);
+      await start.click();
+    }
+    await expect(start).toBeEnabled();
+    await page.evaluate(() => window.pageView.dispose());
+    assert.deepEqual(await page.evaluate(() => discards), [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+  });
+
   test(`controlled upload, duplicate chunks, lost start response and privacy in ${locale}`, async (t) => {
-    const browser = await chromium.launch({
-      channel: process.env.B1_CHROME_CHANNEL,
-    });
-    t.after(() => browser.close());
-    const page = await browser.newPage({
-      viewport: { width: locale === "zh-CN" ? 390 : 960, height: 830 },
-    });
-    await page.route("**/*", (route) => {
-      const name = new URL(route.request().url()).pathname.slice(1);
-      if (!name)
-        return route.fulfill({
-          contentType: "text/html",
-          body: "<main></main>",
-        });
-      if (["index.mjs", "uploads.mjs", "study.css"].includes(name))
-        return route.fulfill({
-          path: path.join(assets, name),
-          contentType: name.endsWith("css") ? "text/css" : "text/javascript",
-        });
-      return route.abort();
-    });
-    await page.goto("https://sample.invalid/");
+    const page = await uploadPage(t, locale);
     await page.evaluate(async (locale) => {
       const { default: plugin } = await import("/index.mjs");
       window.calls = [];
@@ -278,6 +355,14 @@ for (const locale of ["zh-CN", "en-US"]) {
       .evaluate((el) =>
         el.setSelectionRange(el.value.indexOf("| A"), el.value.indexOf("| A")),
       );
+    await page.locator(".table").first().click();
+    await page.locator(".context").first().uncheck();
+    await page.locator(".table").first().click();
+    await expect(page.locator("#slots li")).toHaveCount(1);
+    await expect(page.locator("#slots li")).toContainText(
+      locale === "zh-CN" ? "缺少上下文" : "missing context",
+    );
+    await page.locator(".context").first().check();
     await page.locator(".table").first().click();
     await previews
       .nth(1)

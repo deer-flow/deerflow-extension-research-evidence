@@ -426,6 +426,21 @@ def test_changed_header_quarantines_previous_window_even_if_original_returns():
     assert "revision_conflict" in cap.reasons
 
 
+@pytest.mark.parametrize("case", ["other-tool", "other-call", "error", "partial_success", "unchanged", "no-mark"])
+def test_out_of_range_read_requires_matching_successful_revision_evidence(case):
+    req, cap, source = controlled()
+    show(req, source, WEEKLY)
+    req.tool_call["args"].update(start_line=7, end_line=7)
+    if case == "other-tool":
+        req.tool.func.__module__ = "other"
+    if case == "other-call":
+        req.tool_call["id"] = "other"
+    mark = {"unchanged": True, "no-mark": False}.get(case, "0" * 64)
+    status = case if case in ("error", "partial_success") else "success"
+    show(req, source, "new", marked=mark, message="other", status=status)
+    assert list(cap.pending) == ["first"] and not cap.quarantined
+
+
 @pytest.mark.parametrize("case", ["failed", "path", "bounds", "transform", "oversized"])
 def test_controlled_replay_conflicts_with_prior_message(case):
     req, cap, source = controlled()
@@ -446,7 +461,10 @@ def test_controlled_replay_conflicts_with_prior_message(case):
 
 
 def clipped(original, cut):
-    marker = f"\n\n[... {len(original) - cut} chars omitted from read_file output. Persistent storage unavailable. Consider narrowing the query or using more specific parameters.]\n\n"
+    marker = (
+        f"\n\n[... {len(original) - cut} chars omitted from read_file output. "
+        "Persistent storage unavailable. Consider narrowing the query or using more specific parameters.]\n\n"
+    )
     trail = [
         dict(
             kind="truncated",
@@ -495,6 +513,13 @@ def test_context_opt_out_and_ambiguous_tables():
         line = 6 if text.startswith("```") else 5
         _, _, source = controlled(text, [dict(ROW, line=line)])
         assert len(source.targets) == 1 and source.targets[0].missing == ("structure",)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_table_before_first_fence_keeps_structure_but_later_table_does_not(fence):
+    _, _, source = controlled(WEEKLY + fence + "\n" + WEEKLY, [ROW, dict(ROW, line=12)])
+    assert len([t for t in source.targets if t.role == "value"]) == 2
+    assert [t.span.line for t in source.targets if t.missing == ("structure",)] == [12]
 
 
 @pytest.mark.parametrize("count", [40, 41])

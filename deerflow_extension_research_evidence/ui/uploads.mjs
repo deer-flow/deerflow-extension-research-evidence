@@ -35,6 +35,7 @@ export function uploads(root, context, t, live, changed) {
   const slots = get("#slots");
   let items = [],
     generation = 0,
+    discarding = Promise.resolve(),
     pending;
   const note = get("#upload-note");
   const abort = get("#abort-upload");
@@ -43,13 +44,23 @@ export function uploads(root, context, t, live, changed) {
     stopped = true;
     abort.disabled = true;
   };
-  const call = (name, payload) => context.callBackend(name, payload);
+  const call = async (name, payload) => context.callBackend(name, payload);
   const active = () => get("#use-files").checked;
   function resetPending() {
     const prior = pending;
     pending = undefined;
-    if (prior && !prior.started)
-      call("discard_upload", { batch_id: prior.batch_id }).catch(() => {});
+    if (prior)
+      discarding = call("discard_upload", { batch_id: prior.batch_id }).catch(
+        () => {},
+      );
+  }
+  function rejected(error) {
+    // The pinned host wraps HTTP failures in a plain Error. An ambiguous
+    // transport failure must retry the same batch and idempotency key.
+    const status =
+      error?.status ??
+      error?.message?.match(/^Plugin action unavailable \((\d+)\)$/)?.[1];
+    if ([404, 409, 410, 422, 429].includes(Number(status))) resetPending();
   }
   function edit() {
     resetPending();
@@ -116,12 +127,13 @@ export function uploads(root, context, t, live, changed) {
           kind === "table",
           find(".context").checked,
         );
-        if (
-          !item.selections.some(
-            (v) => JSON.stringify(v) === JSON.stringify(selection),
-          )
-        )
-          item.selections.push(selection);
+        const existing = item.selections.findIndex((v) =>
+          kind === "table"
+            ? v.kind === "table" && v.line === selection.line
+            : JSON.stringify(v) === JSON.stringify(selection),
+        );
+        if (existing < 0) item.selections.push(selection);
+        else item.selections[existing] = selection;
         updateList();
         edit();
       };
@@ -197,6 +209,8 @@ export function uploads(root, context, t, live, changed) {
     }
     try {
       if (!pending) {
+        await discarding;
+        check();
         const batch = await call("begin_upload", {
           request_id: request,
           opt_in: true,
@@ -240,8 +254,8 @@ export function uploads(root, context, t, live, changed) {
         note.textContent = "";
       } else
         note.textContent = t(
-          "Retry, or reselect the files and check your selection limits.",
-          "请重试，或重新选取文件并检查选区是否超限。",
+          "Retry with the selected files or adjust your selections.",
+          "可使用已选文件重试，或调整选区。",
         );
       throw error;
     } finally {
@@ -261,8 +275,10 @@ export function uploads(root, context, t, live, changed) {
     clear,
     resetPending,
     lock,
-    started: () => {
-      pending.started = true;
+    rejected,
+    accepted: () => {
+      pending = undefined;
+      clear();
     },
   };
 }

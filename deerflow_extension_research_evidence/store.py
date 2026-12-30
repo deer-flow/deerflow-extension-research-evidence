@@ -14,8 +14,8 @@ from uuid import uuid4
 from deerflow_extension_api import AgentRunError
 
 from . import mapping
-from .sources import Batch
 from .selection import FIXTURE, PASSAGES, SOURCE_DIGEST
+from .sources import Batch
 
 MAX_ACTIVE = 16
 RETENTION = 24 * 3600
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS studies (
     acknowledged INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
     run_status TEXT NOT NULL DEFAULT 'pending', capture_status TEXT NOT NULL DEFAULT 'pending',
     batch TEXT UNIQUE, manifest_digest TEXT,
+    cleared_count INTEGER, import_started INTEGER NOT NULL DEFAULT 0,
     UNIQUE(owner, request), UNIQUE(thread, incarnation, run, task)
 );
 """
@@ -109,18 +110,24 @@ class Store:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version > 2:
             raise ValueError("Unsupported ledger version")
-        existing = self.db.execute("PRAGMA table_info(studies)").fetchall()
+        existing = {row["name"] for row in self.db.execute("PRAGMA table_info(studies)")}
         # Replace the parent only. Child constraints must continue to point at studies.
         migrate = ""
-        if existing and "batch" not in {c["name"] for c in existing}:
+        if existing and "batch" not in existing:
             migrate = (
                 STUDIES.replace("studies (", "studies_v2 (")
                 + """
-                INSERT INTO studies_v2 SELECT *,NULL,NULL FROM studies;
+                INSERT INTO studies_v2 SELECT *,NULL,NULL,NULL,0 FROM studies;
                 DROP TABLE studies;
                 ALTER TABLE studies_v2 RENAME TO studies;
             """
             )
+        elif existing and "cleared_count" not in existing:
+            # Early B2 pilot ledgers already have the upload tables.
+            migrate = """
+                ALTER TABLE studies ADD COLUMN cleared_count INTEGER;
+                ALTER TABLE studies ADD COLUMN import_started INTEGER NOT NULL DEFAULT 0;
+            """
         self.db.execute("PRAGMA foreign_keys=OFF")
         try:
             with self.db:
@@ -195,6 +202,18 @@ class Store:
             )
             return study, key
 
+    def begin_import(self, study):
+        """Persist the possibility of a host copy before each write, unless cancelled."""
+        with self.db:
+            return (
+                self.db.execute(
+                    """UPDATE studies SET import_started=1 WHERE id=? AND batch IS NOT NULL
+                AND capture_status='pending' AND cancelled=0""",
+                    (study,),
+                ).rowcount
+                == 1
+            )
+
     def prepare(self, study, thread, path, batch=None):
         with self.db:
             ready = (
@@ -235,6 +254,10 @@ class Store:
         count = self.db.execute("SELECT COUNT(DISTINCT selector) FROM fragments WHERE study=?", (study,)).fetchone()[0]
         extra = {}
         if row["batch"]:
+            if row["import_started"] and (
+                row["capture_status"] == "cancelled" or (not row["acknowledged"] and row["capture_status"] != "pending")
+            ):
+                reasons.append("host_copy_may_remain")
             count, context, supported = self.db.execute(
                 "SELECT COUNT(*),COALESCE(SUM(context_complete),0),COALESCE(SUM(revision_supported),0) "
                 "FROM coverage WHERE study=?",
@@ -248,7 +271,9 @@ class Store:
             "run_id": row["run"],
             "run_status": row["run_status"],
             "capture_status": row["capture_status"],
-            "selected_count": len(json.loads(row["selected"])),
+            "selected_count": row["cleared_count"]
+            if row["cleared_count"] is not None
+            else len(json.loads(row["selected"])),
             "covered_count": count,
             "reason_codes": reasons,
             "expires_at": row["expires"],
@@ -282,7 +307,10 @@ class Store:
             self.db.execute("DELETE FROM observations WHERE study=?", (study,))
             self.db.execute("DELETE FROM study_sources WHERE study=?", (study,))
             self.db.execute("DELETE FROM gaps WHERE study=?", (study,))
-            self.db.execute("UPDATE studies SET selected='[]' WHERE id=? AND batch IS NOT NULL", (study,))
+            self.db.execute(
+                "UPDATE studies SET selected='[]',cleared_count=? WHERE id=? AND batch IS NOT NULL",
+                (view["selected_count"], study),
+            )
             self.db.execute("INSERT INTO gaps VALUES (?, ?)", (study, status))
             return self.read(owner, study)
 

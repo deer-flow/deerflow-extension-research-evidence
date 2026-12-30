@@ -127,9 +127,8 @@ class Batch:
         args = reader_args(request)
         source = self.find(args.get("path")) if args else None
         if source and source.index:
-            window = Window.parse(args, source.index.lines)
-            if window:
-                return source, window
+            # The reader can still report a changed revision outside the original file.
+            return source, Window.parse(args, source.index.lines)
         return None
 
     def seal(self):
@@ -172,7 +171,7 @@ class Uploads:
 
     def expire(self):
         for batch in tuple(self.batches.values()):
-            if batch.state in ("open", "sealed") and time.monotonic() >= batch.deadline:
+            if batch.state in ("open", "sealed", "reserving") and time.monotonic() >= batch.deadline:
                 self.release(batch)
 
     def lookup(self, owner, batch_id):

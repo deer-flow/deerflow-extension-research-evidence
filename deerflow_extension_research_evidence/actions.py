@@ -178,22 +178,28 @@ class Actions:
         # Know our own ID even if cancellation races the executor's COMMIT.
         # A duplicate request belongs to the original action and must never be abandoned here.
         proposed = uuid4().hex
+        request = identifier(payload["request_id"])
+        if batch:
+            # Claim the buffers before yielding to the single writer. Concurrent
+            # retries can look up the study but cannot own or discard this batch.
+            batch.state = "reserving"
         try:
             study, key = await self.store.call(
                 self.store.reserve,
                 proposed,
                 owner,
-                identifier(payload["request_id"]),
+                request,
                 question,
                 selected,
                 batch_id,
                 batch.digest if batch else None,
             )
-        except asyncio.CancelledError:
-            if batch and batch.state == "sealed":
+        except (Exception, asyncio.CancelledError) as error:
+            if batch:
                 uploads.release(batch)
-            with suppress(Exception):
-                await self.store.call(self.store.finish, proposed, "unknown", "incomplete", {"admission_failed"})
+            if isinstance(error, asyncio.CancelledError):
+                with suppress(Exception):
+                    await self.store.call(self.store.finish, proposed, "unknown", "incomplete", {"admission_failed"})
             raise
         if key is None:
             return await self.get_study({"study_id": study}, ctx)
@@ -202,11 +208,15 @@ class Actions:
         receipts = []
         try:
             if batch:
-                require(uploads.lookup(owner, batch_id) is batch and batch.state == "sealed")
+                require(uploads.lookup(owner, batch_id) is batch and batch.state == "reserving")
                 batch.state = "active"
             thread = await runs.create_thread()
             if batch:
                 for source in batch.sources:
+                    # An import can write bytes even if no usable receipt comes back.
+                    if not await self.store.call(self.store.begin_import, study):
+                        uploads.release(batch)
+                        return await self.store.call(self.store.read, owner, study)
                     receipt = await runs.import_artifact(
                         thread_id=thread, filename=source.alias, content=bytes(source.raw)
                     )
@@ -232,6 +242,7 @@ class Actions:
             if not await self.store.call(self.store.prepare, study, thread, path, batch):
                 if batch:
                     uploads.release(batch)
+                    await self.store.call(self.store.finish, study, "unknown", "incomplete", {"admission_failed"})
                 return await self.store.call(self.store.read, owner, study)
             if thread in self.service.active:
                 raise AgentRunError(429, "Study capacity reached")
@@ -267,11 +278,8 @@ class Actions:
             reason = "admission_unknown" if entry else "admission_failed"
             if isinstance(error, AgentRunError):
                 reason = "over_budget" if error.status_code == 429 else "admission_failed"
-            reasons = {reason}
-            if batch and receipts:
-                reasons.add("host_copy_may_remain")
             with suppress(Exception):
-                await self.store.call(self.store.finish, study, "unknown", "incomplete", reasons)
+                await self.store.call(self.store.finish, study, "unknown", "incomplete", {reason})
             if isinstance(error, asyncio.CancelledError):
                 raise
         view = await self.store.call(self.store.read, owner, study)

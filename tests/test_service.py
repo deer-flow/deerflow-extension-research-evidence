@@ -3,8 +3,8 @@
 import asyncio
 import base64
 import hashlib
-import time
 import sqlite3
+import time
 from dataclasses import replace
 from threading import Event
 from unittest.mock import AsyncMock
@@ -25,8 +25,8 @@ from deerflow_extension_research_evidence.actions import Actions
 from deerflow_extension_research_evidence.observer import MAX_SCAN, Capture, VisibleObserver
 from deerflow_extension_research_evidence.selection import LINES, SOURCE, SOURCE_DIGEST
 from deerflow_extension_research_evidence.service import ResearchService
-from deerflow_extension_research_evidence.store import Store
 from deerflow_extension_research_evidence.sources import CHUNK, MAX_FILE, Uploads
+from deerflow_extension_research_evidence.store import Store
 
 PAYLOAD = {
     "opt_in": True,
@@ -881,6 +881,57 @@ async def test_split_utf8_chunk_and_discard(uploaded):
         await uploaded.actions.start_study(payload, uploaded.ctx)
 
 
+@pytest.mark.parametrize("cancel_original", [False, True])
+async def test_cancel_during_upload_reservation_only_releases_own_batch(uploaded, monkeypatch, cancel_original):
+    h = uploaded
+    payload = await sealed(h)
+    batch = h.service.uploads.batches[payload["batch_id"]]
+    store = h.service.store
+    reserve = store.reserve
+    entered, proceed = Event(), Event()
+
+    def blocked(*args):
+        entered.set()
+        assert proceed.wait(5)
+        return reserve(*args)
+
+    monkeypatch.setattr(store, "reserve", blocked)
+    original = asyncio.create_task(h.actions.start_study(payload, h.ctx))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        cancelled = original
+        if not cancel_original:
+            cancelled = asyncio.create_task(h.actions.start_study(payload, h.ctx))
+            await asyncio.sleep(0)
+        cancelled.cancel()
+        await asyncio.sleep(0)
+    finally:
+        proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    if cancel_original:
+        assert not batch.sources[0].raw and not h.service.uploads.batches
+        assert h.rows("SELECT capture_status FROM studies") == [("incomplete",)]
+        h.runs.start.assert_not_awaited()
+    else:
+        view = await original
+        assert view["capture_status"] == "pending" and batch.state == "active"
+        assert (await h.actions.start_study(payload, h.ctx))["study_id"] == view["study_id"]
+        h.runs.import_artifact.assert_awaited_once()
+        assert h.runs.import_artifact.await_args.kwargs["content"] == WEEKLY.encode()
+        h.runs.start.assert_awaited_once()
+
+
+async def test_capacity_rejection_releases_upload_before_next_begin(uploaded, monkeypatch):
+    h = uploaded
+    payload = await sealed(h)
+    monkeypatch.setattr("deerflow_extension_research_evidence.store.MAX_ACTIVE", 0)
+    with pytest.raises(AgentRunError) as err:
+        await h.actions.start_study(payload, h.ctx)
+    assert err.value.status_code == 429 and not h.service.uploads.batches
+    await h.actions.begin_upload(dict(request_id="edited", opt_in=True, files=[spec(WEEKLY.encode())]), h.ctx)
+
+
 async def test_batch_is_bound_once_and_deletion_never_restores_excerpts(uploaded):
     h = uploaded
     payload = await sealed(h)
@@ -912,6 +963,8 @@ async def test_batch_is_bound_once_and_deletion_never_restores_excerpts(uploaded
     ref = {"study_id": final["study_id"]}
     deleted = await h.actions.delete_excerpts(ref, h.ctx)
     assert deleted == await h.actions.delete_excerpts(ref, h.ctx)
+    assert deleted["selected_count"] == 2 and deleted["covered_count"] == 0
+    assert h.rows("SELECT selected FROM studies") == [("[]",)]
     assert (await h.actions.start_study(payload, h.ctx))["capture_status"] == "deleted"
     for name in (
         "study_sources",
@@ -927,23 +980,55 @@ async def test_batch_is_bound_once_and_deletion_never_restores_excerpts(uploaded
     h.runs.start.assert_awaited_once()
 
 
-async def test_partial_import_failure_starts_no_run(uploaded):
+@pytest.mark.parametrize("failure", ["first", "second", "timeout", "cancel", "cancel-last", "cancel-task"])
+async def test_partial_import_failure_starts_no_run(uploaded, failure):
     h = uploaded
     data = (WEEKLY.encode(), [ROW])
     payload = await sealed(h, [data, data])
     original = h.runs.import_artifact.side_effect
 
-    def bad(**args):
+    async def bad(**args):
         receipt = original(**args)
-        if h.runs.import_artifact.call_count == 2:
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "cancel-task":
+            raise asyncio.CancelledError
+        if failure == "cancel" or (failure == "cancel-last" and h.runs.import_artifact.call_count == 2):
+            [(study,)] = h.rows("SELECT id FROM studies")
+            await h.actions.cancel_study({"study_id": study}, h.ctx)
+        elif failure in ("first", "second") and h.runs.import_artifact.call_count == (2 if failure == "second" else 1):
             receipt["sha256"] = "0" * 64
         return receipt
 
     h.runs.import_artifact.side_effect = bad
-    view = await h.actions.start_study(payload, h.ctx)
-    assert set(view["reason_codes"]) == {"admission_failed", "host_copy_may_remain"}
+    if failure == "cancel-task":
+        with pytest.raises(asyncio.CancelledError):
+            await h.actions.start_study(payload, h.ctx)
+        view = await h.actions.start_study(payload, h.ctx)
+    else:
+        view = await h.actions.start_study(payload, h.ctx)
+    reason = "cancelled" if failure in ("cancel", "cancel-last") else "admission_failed"
+    assert set(view["reason_codes"]) == {reason, "host_copy_may_remain"}
+    assert view["selected_count"] == 4 and not view["covered_count"]
+    assert h.runs.import_artifact.await_count == (2 if failure in ("second", "cancel-last") else 1)
     assert not h.service.uploads.batches and not h.rows("SELECT * FROM study_sources")
     h.runs.start.assert_not_called()
+
+
+async def test_cancel_before_first_import_does_not_warn_about_host_copy(uploaded):
+    h = uploaded
+    payload = await sealed(h)
+
+    async def create():
+        [(study,)] = h.rows("SELECT id FROM studies")
+        await h.actions.cancel_study({"study_id": study}, h.ctx)
+        return "thread"
+
+    h.runs.create_thread.side_effect = create
+    view = await h.actions.start_study(payload, h.ctx)
+    assert view["reason_codes"] == ["cancelled"] and view["selected_count"] == 2
+    h.runs.import_artifact.assert_not_awaited()
+    assert not h.service.uploads.batches
 
 
 async def test_partial_visibility_one_operand_and_missing_header(uploaded):
@@ -972,7 +1057,7 @@ async def test_combine_three_independent_ranges_preserves_weakest_basis(uploaded
     assert len(h.rows("SELECT * FROM source_reads")) == 3
 
 
-@pytest.mark.parametrize("mode", ["cancel", "authority", "outline", "rollback", "mixed"])
+@pytest.mark.parametrize("mode", ["cancel", "authority", "outline", "rollback", "mixed", "appended"])
 async def test_upload_stop_cleanup_and_isolation(uploaded, mode):
     h = uploaded
     data = (WEEKLY.encode(), [ROW])
@@ -983,7 +1068,9 @@ async def test_upload_stop_cleanup_and_isolation(uploaded, mode):
         await h.actions.cancel_study({"study_id": view["study_id"]}, h.ctx)
     if mode == "authority":
         h.runs.get_state.side_effect = AgentRunError(403, "revoked")
-    if mode == "mixed":
+    if mode in ("mixed", "appended"):
+        if mode == "appended":
+            req.tool_call["args"].update(start_line=7, end_line=7)
         show(req, source, WEEKLY, marked="0" * 64, message="changed")
         other = cap.selection.sources[1]
         req.tool_call["args"] = {"path": other.path}
@@ -995,7 +1082,7 @@ async def test_upload_stop_cleanup_and_isolation(uploaded, mode):
     await h.stop()
     final = await h.finished(view)
     assert not source.raw and not source.index
-    if mode == "mixed":
+    if mode in ("mixed", "appended"):
         assert final["covered_count"] == 2 and final["selected_count"] == 4
         assert "revision_conflict" in final["reason_codes"]
         assert h.rows("SELECT DISTINCT source_id FROM source_reads") == [(other.id,)]
@@ -1009,7 +1096,8 @@ async def test_upload_stop_cleanup_and_isolation(uploaded, mode):
         }[mode] in final["reason_codes"]
 
 
-async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_path):
+@pytest.mark.parametrize("broken", [False, True])
+async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_path, broken):
     root = tmp_path / "ledger"
     root.mkdir(mode=0o700)
     with sqlite3.connect(root / "studies.sqlite3") as db:
@@ -1017,13 +1105,17 @@ async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_pat
         CREATE TABLE studies (
             id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
             execution_key TEXT NOT NULL UNIQUE, fixture TEXT NOT NULL, source_digest TEXT NOT NULL,
-            selected TEXT NOT NULL, expires INTEGER NOT NULL, thread TEXT, path TEXT, incarnation TEXT, run TEXT, task TEXT,
+            selected TEXT NOT NULL, expires INTEGER NOT NULL, thread TEXT, path TEXT, incarnation TEXT,
+            run TEXT, task TEXT,
             acknowledged INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
             run_status TEXT NOT NULL DEFAULT 'pending', capture_status TEXT NOT NULL DEFAULT 'pending',
             UNIQUE(owner, request), UNIQUE(thread, incarnation, run, task)
         );
         CREATE TABLE observations(study TEXT REFERENCES studies(id) ON DELETE CASCADE, message TEXT NOT NULL,
             digest TEXT, transforms TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(study,message));
+        CREATE TABLE fragments(study TEXT, message TEXT, ordinal INTEGER, selector TEXT, excerpt TEXT, digest TEXT,
+            PRIMARY KEY(study,message,ordinal),
+            FOREIGN KEY(study,message) REFERENCES observations(study,message) ON DELETE CASCADE);
         """)
         for name in ("pending", "deleted", "complete"):
             db.execute(
@@ -1033,6 +1125,18 @@ async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_pat
                 (name, name, name, int(time.time() + 600), name),
             )
         db.execute("""INSERT INTO observations VALUES ('complete','m','digest','[]','complete')""")
+        db.execute("INSERT INTO fragments VALUES ('complete','m',1,'q1','kept','digest')")
+        if broken:
+            db.execute("INSERT INTO fragments VALUES ('orphan','m',1,'q1','orphan','digest')")
+    if broken:
+        with pytest.raises(ValueError, match="Invalid ledger migration"):
+            await ResearchService(root).start(None)
+        with sqlite3.connect(root / "studies.sqlite3") as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (0,)
+            assert "batch" not in {col[1] for col in db.execute("PRAGMA table_info(studies)")}
+            assert db.execute("SELECT count(*) FROM fragments").fetchone() == (2,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('studies_v2','study_sources')").fetchall()
+            db.execute("DELETE FROM fragments WHERE study='orphan'")
     service = ResearchService(root, controlled_uploads=True)
     await service.start(None)
     store = service.store
@@ -1047,8 +1151,11 @@ async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_pat
         with sqlite3.connect(root / "studies.sqlite3") as db:
             assert db.execute("PRAGMA user_version").fetchone() == (2,)
             assert db.execute("SELECT study FROM observations").fetchall() == [("complete",)]
+            assert db.execute("SELECT excerpt FROM fragments").fetchall() == [("kept",)]
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
         await store.call(store.delete_excerpts, "alice", "complete")
+        with sqlite3.connect(root / "studies.sqlite3") as db:
+            assert not db.execute("SELECT * FROM fragments").fetchall()
     finally:
         await service.stop()
 

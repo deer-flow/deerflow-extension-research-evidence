@@ -264,7 +264,6 @@ function mount(root, context) {
         form.elements.question.disabled = form.elements.opt.disabled = true;
         body.batch_id = await upload.transfer(body.request_id);
         if (!live() || current !== revision) return;
-        upload.started();
       }
       const data = await context.callBackend(name, body);
       if (!live() || current !== revision) return;
@@ -275,13 +274,14 @@ function mount(root, context) {
       if (changed || name !== "get_study") loadRecent();
       if (name === "start_study") {
         request = undefined;
-        upload?.clear();
+        upload?.accepted();
         form.elements.opt.checked = false;
         update();
       }
-    } catch {
+    } catch (error) {
       if (!live() || current !== revision) return;
       if (name === "start_study") {
+        upload?.rejected(error);
         busy = false;
         loadRecent();
       }

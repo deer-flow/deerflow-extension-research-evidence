@@ -16,10 +16,10 @@ config:
 ```
 
 1. Sign in and open **Research evidence / 研究证据**. Choose **Upload for this study / 本次上传**. Pick one to four nonempty UTF-8 `.txt` or `.md` files, at most 2 MiB each. Mark converted Markdown explicitly.
-2. Place the cursor on a line and choose **Add text / 选取文字** or select a complete phrase. Multiline selections authorize whole lines. For a Markdown data row, choose **Add table row / 选取表格行**. Check the context setting before adding the row. The selection list shows the scope for each file. Remove an item to change its scope.
-3. Ask a question, check the single-run consent box and start. The page sends original bytes only after consent. Use **Stop upload / 停止上传** before dispatch to discard the batch. Use **Cancel research / 取消研究** after admission. A failed import can leave copies in the dedicated host thread.
+2. Place the cursor on a line and choose **Add text / 选取文字** or select a complete phrase. Multiline selections authorize whole lines. For a Markdown data row, choose **Add table row / 选取表格行**. To change the context setting for a row, adjust the checkbox and add that row again. The latest selection replaces the earlier one.
+3. Ask a question, check the single-run consent box and start. The page sends original bytes only after consent. Use **Stop upload / 停止上传** before dispatch to discard the batch. Use **Cancel research / 取消研究** after admission. If the host may have written a file before admission failed or was cancelled, the page warns that a copy may remain, even if the first import never returned a valid receipt.
 4. Inspect the three counts. The denominator is the number of unique selected text spans and data cells. Context fragments such as headers are dependencies. The counts measure visible values, complete context and sufficient revision evidence separately. `capture_status=complete` alone cannot establish that a claim is correct. `verification_status` stays `unverified`.
-5. **Delete excerpts / 删除片段** erases local excerpts, observations, references, sources and gaps. The owner can do this after thread deletion or ID reuse. A small idempotency record survives until expiry. Host uploads, conversation history, logs and imported copies have separate lifetimes.
+5. **Delete excerpts / 删除片段** erases local excerpts, observations, references, sources and gaps. The owner can do this after thread deletion or ID reuse. Deletion and cancellation retain the original selection count and a small idempotency record until expiry. They clear the individual target IDs. Host uploads, conversation history, logs and imported copies have separate lifetimes.
 
 ## Reproducible example
 
@@ -60,6 +60,8 @@ Only the extension's signed-in page uses the actions. The extension registers no
 | `start_study` | `request_id`, `opt_in=true`, `question` and `batch_id`, or the existing B1 fixture form. Reserve by owner and request fingerprint. One dedicated thread, unique aliases even for identical filenames and contents, one run with all original verified receipts. The prompt contains the question, paths and line numbers. Retry the same request after a lost acknowledgement. |
 | `discard_upload` | `batch_id`. Release unconsumed memory. A running study uses `cancel_study`. |
 
+Only the first start attempt owns the sealed buffers during reservation. Cancelling a duplicate leaves those buffers intact. A rejected reservation releases them on the server. After a rejection or expiry, retry with the files still selected. Editing the form discards the old batch before the next upload begins. If a response is lost, retry without editing to reuse the original request and batch.
+
 The host accepts up to 256 KiB JSON per action with a 30-second handler timeout. Reserve up to 8 MiB of original data per unused batch, one such batch per user. The process limits original bytes and packed sparse indexes to 64 MiB and 32 batch slots. Index every 128th line and retain selected coordinates. Temporary processing allocations and the host's own copies count separately. Batches expire five minutes after creation. Abandonment, timeout, cancellation, rejection, stop and shutdown release private buffers. Restart marks unfinished studies with `restart_gap`. B1's independent five-minute capture deadline, 16 pending studies and 24-hour expiry still apply.
 
 The observer accepts only a bound lead task and the exact built-in reader. It validates tool success, tool metadata, receipt path, effective range, result ID and the ordered transform trail. It never issues a second tool call. A tool-level `partial_success` cannot support a passage. Budget middleware clipping after success can support complete anchored units. Only the raw sample of a recognized external preview is eligible. A synopsis, pointer, journal or model output cannot supply text. The observer scans at most 128 KiB per result or source window. Large files may require bounded ranges. The retention limits are 64 observations and 64 excerpts per study, 2 KiB per fragment and 64 KiB total. Shared headers consume capacity once.
@@ -85,6 +87,7 @@ B2_BROWSER=1 "$DEERFLOW_BACKEND/.venv/bin/python" -B -m pytest -p no:cacheprovid
 | Two identical files, different selected teams | Four values, four complete contexts and four full-revision matches. Paths and row labels remain independent. |
 | Only the data row | Two visible values, no complete context or full-revision proof. Explicit missing headers and units. |
 | Replace the header before reading an unchanged row | Revision conflict, zero retained values for that source. |
+| Append a line after a full read, then read only the new line | A changed read mark withdraws the earlier excerpts even though the new line falls outside the original index. |
 | Disable the host mark for a ranged read | Zero retained values and a revision gap. |
 | Force clipping or externalization | One of two selected lines survives. The hidden marker and visible unselected tail never enter the extension store. |
 | Four files of 2 MiB | All imports succeed. Four row reads cover eight cells with limited evidence. |

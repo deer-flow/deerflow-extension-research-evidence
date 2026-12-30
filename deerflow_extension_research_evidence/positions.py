@@ -5,6 +5,7 @@ import json
 import re
 from array import array
 from dataclasses import dataclass
+from functools import cached_property
 
 from .selection import HEADER
 
@@ -52,6 +53,11 @@ class Index:
             if not n % STRIDE:
                 self.offsets.append(match.end())
         self.lines = n + int(not raw.endswith(b"\n"))
+
+    @cached_property
+    def first_fence(self):
+        offsets = (self.raw.find(b"```"), self.raw.find(b"~~~"))
+        return min((pos for pos in offsets if pos >= 0), default=len(self.raw))
 
     def offset(self, line):
         if type(line) is not int or line < 1 or line > self.lines + 1:
@@ -111,8 +117,7 @@ def _table(index, n, row):
     if len(headers) != len(cells) or len({header[a:b] for a, b in headers}) != len(headers):
         return None
     # Do not infer structure inside or after a possibly open code fence.
-    before = index.offset(sep - 1)
-    if b"```" in index.raw[:before] or b"~~~" in index.raw[:before]:
+    if index.first_fence < index.offset(sep - 1):
         return None
     title_line = sep - 2
     if title_line and not index.line(title_line).strip():
