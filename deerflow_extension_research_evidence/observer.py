@@ -167,18 +167,33 @@ class Capture:
         for msg in tool_messages(result):
             if msg.tool_call_id != call_id or msg.name not in (None, "read_file"):
                 continue
-            status = msg.additional_kwargs.get("deerflow_tool_meta", {}).get("status")
-            if msg.status != "success" or status == "error":
-                self.reasons.add("tool_error")
-                continue
-            if status != "success":
-                self.reasons.add("partial_result" if status == "partial_success" else "unknown_status")
-                continue
-            self.incarnation = incarnation
-            if not msg.id or not msg.id.strip() or len(msg.id) > 256:
-                self.reasons.add("missing_result_identity")
-                continue
-            self.enqueue(msg.id, visible_result(msg, self.selection, window))
+            try:
+                self._observe_message(msg, incarnation, window)
+            except OverflowError:
+                self._reject(msg.id, "over_budget")
+            except Exception:
+                self._reject(msg.id, "parse_error")
+
+    def _observe_message(self, msg, incarnation, window):
+        status = msg.additional_kwargs.get("deerflow_tool_meta", {}).get("status")
+        if msg.status != "success" or status == "error":
+            self._reject(msg.id, "tool_error")
+            return
+        if status != "success":
+            self._reject(msg.id, "partial_result" if status == "partial_success" else "unknown_status")
+            return
+        self.incarnation = incarnation
+        if not msg.id or not msg.id.strip() or len(msg.id) > 256:
+            self.reasons.add("missing_result_identity")
+            return
+        self.enqueue(msg.id, visible_result(msg, self.selection, window))
+
+    def _reject(self, identity, reason):
+        # An unreadable replay cannot establish that the earlier observation still applies.
+        self.reasons.add(reason)
+        if isinstance(identity, str) and self.pending.pop(identity, None) is not None:
+            self.conflicts.add(identity)
+            self.reasons.add("identity_conflict")
 
     def enqueue(self, identity, observed):
         if identity in self.conflicts:
@@ -186,9 +201,7 @@ class Capture:
         old = self.pending.get(identity)
         if old is not None:
             if old != observed:
-                del self.pending[identity]
-                self.conflicts.add(identity)
-                self.reasons.add("identity_conflict")
+                self._reject(identity, "identity_conflict")
             return
         if len(self.pending) + len(self.conflicts) >= MAX_OBSERVATIONS:
             raise OverflowError

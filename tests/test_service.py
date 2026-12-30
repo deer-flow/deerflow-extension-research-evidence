@@ -19,8 +19,8 @@ from deerflow_extension_api import (
 from test_observer import INFO, PATH, request_for, result
 
 from deerflow_extension_research_evidence.actions import Actions
-from deerflow_extension_research_evidence.observer import Capture, VisibleObserver
-from deerflow_extension_research_evidence.selection import SOURCE, SOURCE_DIGEST
+from deerflow_extension_research_evidence.observer import MAX_SCAN, Capture, VisibleObserver
+from deerflow_extension_research_evidence.selection import LINES, SOURCE, SOURCE_DIGEST
 from deerflow_extension_research_evidence.service import ResearchService
 from deerflow_extension_research_evidence.store import Store
 
@@ -220,6 +220,38 @@ async def test_conflicting_replay_quarantines_only_the_conflict(host):
     final = await host.finished(view)
     assert final["capture_status"] == "partial" and final["reason_codes"] == ["identity_conflict"]
     assert host.rows("SELECT message FROM fragments") == [("valid",)]
+    assert host.rows("SELECT message FROM observations WHERE status='conflict'") == [("first",)]
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"content": "x" * (MAX_SCAN + 1)}, "over_budget"),
+        ({"content": [{"type": "image"}]}, "parse_error"),
+        ({"deerflow_tool_transforms": [{"kind": "truncated", "version": 2}]}, "parse_error"),
+        ({"deerflow_tool_meta": None}, "parse_error"),
+        ({"status": "error"}, "tool_error"),
+    ],
+    ids=["oversized", "unsupported-content", "bad-transform", "bad-status", "error"],
+)
+async def test_unreadable_replay_cannot_contribute_coverage(host, change, reason):
+    view = await host.actions.start_study(PAYLOAD | {"selected": ["q1", "q2"]}, host.ctx)
+    await host.bind()
+    req = request_for(host.task)
+    replay = result()
+    if "content" in change or "status" in change:
+        replay = replay.model_copy(update=change)
+    else:
+        replay.additional_kwargs.update(change)
+    for message in (result(), replay, result()):
+        VisibleObserver.observe(req, message)
+    req.tool_call["args"].update(start_line=4, end_line=4)
+    VisibleObserver.observe(req, result("second", text=LINES[3]))
+    await host.stop()
+    final = await host.finished(view)
+    assert final["covered_count"] == 1 and final["capture_status"] == "partial"
+    assert set(final["reason_codes"]) == {"identity_conflict", "missing_selection", reason}
+    assert host.rows("SELECT message, selector FROM fragments") == [("second", "q2")]
     assert host.rows("SELECT message FROM observations WHERE status='conflict'") == [("first",)]
 
 
