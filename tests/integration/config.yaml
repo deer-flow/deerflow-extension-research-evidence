@@ -1,0 +1,47 @@
+models:
+  - name: b0-model
+    use: langchain_openai:ChatOpenAI
+    model: b0
+    api_key: synthetic
+    base_url: https://example.invalid
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+title:
+  enabled: false
+memory:
+  enabled: false
+database:
+  backend: sqlite
+run_events:
+  backend: db
+plugins:
+  - name: research-evidence
+    package: deerflow-extension-research-evidence
+    use: deerflow_extension_research_evidence:install
+    required: true
+  - name: b0-probe
+    use: b0_probe:install
+    required: true
+tool_groups:
+  - name: file:read
+  - name: file:write
+  - name: knowledge
+tools:
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+  - name: knowledge_search
+    group: knowledge
+    use: deerflow.knowledge.tools:knowledge_search_tool
+    provider: synthetic
+tool_output:
+  exempt_tools: []
+  externalize_min_chars: 0
+  fallback_max_chars: 1024
+  fallback_head_chars: 320
+  fallback_tail_chars: 160
+knowledge_base:
+  enabled: true
