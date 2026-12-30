@@ -84,7 +84,11 @@ class ToolObserver(AgentMiddleware):
         if not isinstance(messages, (tuple, list)):
             return result
         for message in messages:
-            if isinstance(message, ToolMessage) and message.tool_call_id == request.tool_call["id"]:
+            if (
+                isinstance(message, ToolMessage)
+                and message.tool_call_id == request.tool_call["id"]
+                and message.status == "success"
+            ):
                 seen.incarnation = incarnation
                 target = seen.visible if self.placement == Placement.TOOL_VISIBLE else seen.raw
                 target[message.tool_call_id] = message.model_copy(deep=True)
@@ -98,6 +102,7 @@ class Probe:
     def __init__(self):
         self.pending: dict[str, Admission] = {}
         self.observed: dict[str, Observation] = {}
+        self.skipped: dict[str, tuple[int, str]] = {}
         self.stops: dict[str, TaskInfo] = {}
 
     def contribute_middlewares(self, app_store, ctx):
@@ -116,7 +121,9 @@ class Probe:
             await admission.runs.validate_artifact_source(
                 thread_id=info.thread_id, run_id=info.run_id, idempotency_key=admission.key
             )
-        except AgentRunError:
+        except AgentRunError as error:
+            # This also checks sandbox capture support. Keep diagnostics local to the synthetic probe.
+            self.skipped[info.run_id] = (error.status_code, str(error))
             return
         seen = Observation(admission.user, info)
         task_store.set(seen)
@@ -176,7 +183,10 @@ async def view_document(document: str, request: Request):
 async def upload(thread: str, request: Request):
     principal_id(request)
     runs = require_agent_runs(request).for_plugin("research-evidence")
-    return await runs.import_artifact(thread_id=thread, filename="source.md", content=await request.body())
+    try:
+        return await runs.import_artifact(thread_id=thread, filename="source.md", content=await request.body())
+    except AgentRunError as error:
+        raise HTTPException(error.status_code) from None
 
 
 @router.post("/research/{thread}")
