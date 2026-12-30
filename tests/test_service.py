@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import hashlib
+import json
 import sqlite3
 import time
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,8 +23,13 @@ from deerflow_extension_api import (
 )
 from test_observer import INFO, PATH, ROW, WEEKLY, clipped, request_for, result, show
 
+from deerflow_extension_research_evidence import checks
 from deerflow_extension_research_evidence.actions import Actions
-from deerflow_extension_research_evidence.observer import MAX_SCAN, Capture, VisibleObserver
+from deerflow_extension_research_evidence.observer import (
+    MAX_SCAN,
+    Capture,
+    VisibleObserver,
+)
 from deerflow_extension_research_evidence.selection import LINES, SOURCE, SOURCE_DIGEST
 from deerflow_extension_research_evidence.service import ResearchService
 from deerflow_extension_research_evidence.sources import CHUNK, MAX_FILE, Uploads
@@ -1149,7 +1156,7 @@ async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_pat
                 assert row["capture_status"] == status
             assert "revision_count" not in row
         with sqlite3.connect(root / "studies.sqlite3") as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (2,)
+            assert db.execute("PRAGMA user_version").fetchone() == (3,)
             assert db.execute("SELECT study FROM observations").fetchall() == [("complete",)]
             assert db.execute("SELECT excerpt FROM fragments").fetchall() == [("kept",)]
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -1291,3 +1298,229 @@ async def test_ordinary_upload_cannot_be_claimed_by_path(uploaded):
         )
     assert exc.value.status_code == 422 and "unverifiable_upload" in str(exc.value)
     uploaded.runs.import_artifact.assert_not_called()
+
+
+def check_session(h):
+    h.service.claim_checks = True
+    h.ctx = replace(h.ctx, settings={**h.ctx.settings, "claim_checks": True})
+
+
+async def checking(h):
+    check_session(h)
+    payload = await sealed(h) | {"claim_checks": True}
+    view = await h.actions.start_study(payload, h.ctx)
+    cap = await h.bind()
+    source = cap.selection.sources[0]
+    req = request_for(h.task)
+    req.tool_call["args"] = {"path": source.path}
+    show(req, source, WEEKLY)
+    sentence = "甲组平均响应时间由第1周的10分钟降至第2周的6分钟，下降40%。"
+    answer = f"""{sentence}
+| 论点 | 类型 | 范围 | 来源 | 关系 | 计算 | 缺口 |
+| --- | --- | --- | --- | --- | --- | --- |
+| C1 · {sentence} | 计算 | 甲组，平均响应时间，第1周至第2周，分钟 | S1 第5行 | 支持 | 基准=10分钟，本期=6分钟，百分比变化=−40% | 未审 |
+"""
+    msg = {"id": "answer", "type": "ai", "content": answer}
+    state = {"values": {"messages": [msg]}, "checkpoint_id": "cp", "next": []}
+    h.runs.get_state.return_value = state
+    event = SimpleNamespace(thread_id="thread", run_id="run", seq=7, event_type="llm.ai.response", content=msg)
+    reader = h.service.reader = AsyncMock()
+    reader.get_run_status.return_value = replace(RUN, status="success")
+    reader.list_run_events.return_value = SimpleNamespace(items=[event], has_more=False)
+    return payload, view, state
+
+
+async def checked(h, view):
+    async with asyncio.timeout(4):
+        while True:
+            now = await h.actions.get_study({"study_id": view["study_id"]}, h.ctx)
+            if now.get("check_status") != "pending":
+                return now
+            await asyncio.sleep(0.01)
+
+
+async def test_checks_require_both_switches_and_do_not_change_retry_consent(uploaded):
+    h = uploaded
+    ref = await sealed(h)
+    with pytest.raises(AgentRunError):
+        await h.actions.start_study(ref | {"claim_checks": True}, h.ctx)
+    check_session(h)
+    await h.actions.start_study(ref, h.ctx)
+    with pytest.raises(AgentRunError) as conflict:
+        await h.actions.start_study(ref | {"claim_checks": True}, h.ctx)
+    assert conflict.value.status_code == 409
+    assert not h.rows("SELECT * FROM check_jobs")
+
+
+@pytest.mark.parametrize("mode", ["clean", "changed", "no_reader", "failed", "over_budget", "write_failure"])
+async def test_ledger_check_is_independent_of_capture(uploaded, monkeypatch, mode):
+    h = uploaded
+    payload, view, state = await checking(h)
+    if mode == "changed":
+        h.runs.get_state.side_effect = [state, state | {"checkpoint_id": "other"}]
+    elif mode == "no_reader":
+        h.service.reader = None
+    elif mode in ("failed", "over_budget"):
+
+        def fail(*args):
+            if mode == "failed":
+                raise ValueError("private")
+            raise OverflowError
+
+        monkeypatch.setattr(checks, "evaluate", fail)
+    elif mode == "write_failure":
+        await h.service.store.call(
+            h.service.store.db.execute,
+            "CREATE TRIGGER fail_check BEFORE INSERT ON claim_checks BEGIN SELECT RAISE(ABORT,'private'); END",
+        )
+    await h.stop()
+    result = await checked(h, view)
+    assert result["capture_status"] == "complete"
+    assert result["replay_status"] == "access_unverifiable" and result["verification_status"] == "unverified"
+    assert "private" not in json.dumps(result)
+    if mode == "clean":
+        assert result["check_status"] == "completed"
+        assert result["findings"] == {"current_miscopied": 1, "source_disagrees": 1}
+        assert result["checks"]["source_arithmetic"] == {"mismatch": 1}
+        assert result == await h.actions.start_study(payload, h.ctx)
+        assert "甲组" not in json.dumps(result, ensure_ascii=False)
+        [(details,)] = h.rows("SELECT details FROM claim_checks")
+        assert "甲组" not in str(json.loads(details))
+        assert json.loads(details)["bindings"][0]["current"]["columns"] == [13, 14]
+        monkeypatch.setattr(checks, "RULES", "other")
+        stale = await checked(h, view)
+        assert stale["check_status"] == "stale" and "findings" not in stale
+    else:
+        assert result["check_status"] in ("failed", "blocked")
+        assert not h.rows("SELECT * FROM claim_checks")
+    await h.actions.delete_excerpts({"study_id": view["study_id"]}, h.ctx)
+    assert not h.rows("SELECT * FROM check_jobs") and not h.rows("SELECT * FROM claim_checks")
+
+
+@pytest.mark.parametrize("mode", ["cancel", "delete", "expire"])
+async def test_no_late_check_can_restore_a_study(uploaded, monkeypatch, mode):
+    h = uploaded
+    _, view, _ = await checking(h)
+    arrived, proceed = Event(), Event()
+    evaluate = checks.evaluate
+
+    def delayed(*args):
+        arrived.set()
+        assert proceed.wait(6)
+        return evaluate(*args)
+
+    monkeypatch.setattr(checks, "evaluate", delayed)
+    await h.stop()
+    ref = {"study_id": view["study_id"]}
+    try:
+        assert await asyncio.to_thread(arrived.wait, 3)
+        if mode == "cancel":
+            await h.actions.cancel_study(ref, h.ctx)
+        elif mode == "delete":
+            await h.actions.delete_excerpts(ref, h.ctx)
+        else:
+            store = h.service.store
+            await store.call(store.db.execute, "UPDATE studies SET expires=0")
+            await store.call(store.expire)
+    finally:
+        proceed.set()
+    async with asyncio.timeout(3):
+        while h.service.active:
+            await asyncio.sleep(0.01)
+    assert not h.rows("SELECT * FROM claim_checks") and not h.rows("SELECT * FROM check_jobs")
+
+
+async def test_review_is_grant_bound_audited_and_separate_from_uploads(uploaded):
+    h = uploaded
+    check_session(h)
+    api = h.actions
+    before = await api.begin_practice({"example": "weekly-v1"}, h.ctx)
+    ref = {"review_id": before["review_id"]}
+    assert {v["source"] for v in before["candidates"].values()} == {"-20", "-10"}
+    assert not h.rows("SELECT * FROM studies")
+    other = replace(h.ctx, principal=ExtensionPrincipal("other"))
+    with pytest.raises(AgentRunError):
+        await api.get_check_candidates(ref, other)
+    first = ref | dict(request_id="r1", version=0, candidate="weekly-a", reason="source_confirmed")
+    with pytest.raises(ValueError):
+        await api.resolve_operand(first | {"value": "99"}, h.ctx)
+    chosen = await api.resolve_operand(first, h.ctx)
+    assert chosen == await api.resolve_operand(first, h.ctx)
+    change = first | dict(request_id="r2", candidate="weekly-b", reason="correct_selection")
+    with pytest.raises(AgentRunError) as conflict:
+        await api.resolve_operand(change, h.ctx)
+    assert conflict.value.status_code == 409
+    chosen = await api.resolve_operand(change | dict(version=1), h.ctx)
+    assert chosen["selected"] == "weekly-b" and chosen["history"][1]["previous"] == "weekly-a"
+    assert chosen == await api.get_check_candidates(ref, h.ctx)
+    await api.revoke_practice(ref, h.ctx)
+    for action, payload in ((api.resolve_operand, first), (api.get_check_candidates, ref)):
+        with pytest.raises(AgentRunError):
+            await action(payload, h.ctx)
+    assert not h.rows("SELECT * FROM resolutions")
+
+
+async def test_authorized_foreground_receives_once_and_a_moved_head_invalidates(uploaded):
+    h = uploaded
+    payload, view, state = await checking(h)
+    ref = {"study_id": view["study_id"]}
+    body = ref | {"request_id": payload["request_id"]}
+    assert "live_checks" not in await h.actions.wait_for_checks(ref | {"request_id": "wrong"}, h.ctx)
+    with pytest.raises(AgentRunError):
+        await h.actions.wait_for_checks(body, replace(h.ctx, principal=ExtensionPrincipal("bob")))
+    wait = asyncio.create_task(h.actions.wait_for_checks(body, h.ctx))
+    async with asyncio.timeout(3):
+        while not h.service.active["thread"].listener:
+            await asyncio.sleep(0.01)
+    await h.stop()
+    result = await wait
+    [live] = result["live_checks"]
+    assert (live["inputs"], live["draft"], live["source"]) == (["10", "8"], "-40", "-20")
+    assert "live_checks" not in await h.actions.wait_for_checks(body, h.ctx)
+    assert "live_checks" not in await h.actions.get_study(ref, h.ctx)
+    h.runs.get_state.return_value = state | {"checkpoint_id": "changed"}
+    stale = await h.actions.get_study(ref, h.ctx)
+    assert stale["check_status"] == "stale" and "findings" not in stale
+
+
+async def test_migrate_completed_b2_without_manufacturing_checks(uploaded):
+    h = uploaded
+    _, view, _, req, source = await admitted(h)
+    show(req, source, WEEKLY)
+    await h.stop()
+    before = await h.finished(view)
+    assert before["covered_count"] and "check_status" not in before
+    await h.service.stop()
+    root = h.service.store.directory
+    # Re-create the v2 schema around a real complete B2 study.
+    with sqlite3.connect(root / "studies.sqlite3") as db:
+        db.executescript("""
+            DROP TABLE resolutions;
+            DROP TABLE review_grants;
+            DROP TABLE claim_checks;
+            DROP TABLE check_jobs;
+            PRAGMA user_version=2;
+        """)
+    service = ResearchService(root, controlled_uploads=True, claim_checks=True)
+    await service.start(None)
+    try:
+        assert h.rows("PRAGMA user_version") == [(3,)]
+        assert not h.rows("PRAGMA foreign_key_check")
+        assert not h.rows("SELECT * FROM check_jobs")
+        assert before == await service.store.call(service.store.read, "alice", view["study_id"])
+    finally:
+        await service.stop()
+
+
+async def test_restart_blocks_unfinished_claim_checks(uploaded):
+    h = uploaded
+    _, view, _ = await checking(h)
+    await h.service.stop()
+    service = ResearchService(h.service.store.directory, controlled_uploads=True, claim_checks=True)
+    await service.start(None)
+    try:
+        data = await service.store.call(service.store.read, "alice", view["study_id"])
+        assert data["check_status"] == "blocked" and data["check_reasons"] == ["restart_gap"]
+        assert not h.rows("SELECT * FROM claim_checks")
+    finally:
+        await service.stop()

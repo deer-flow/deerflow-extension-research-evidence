@@ -25,7 +25,9 @@ for (const locale of ["zh-CN", "en-US"]) {
           contentType: "text/html",
           body: "<main></main>",
         });
-      if (["index.mjs", "uploads.mjs", "study.css"].includes(file))
+      if (
+        ["index.mjs", "uploads.mjs", "checks.mjs", "study.css"].includes(file)
+      )
         return route.fulfill({
           path: path.join(assets, file),
           contentType: file.endsWith(".css") ? "text/css" : "text/javascript",
@@ -202,7 +204,7 @@ async function uploadPage(t, locale) {
         contentType: "text/html",
         body: "<main></main>",
       });
-    if (["index.mjs", "uploads.mjs", "study.css"].includes(name))
+    if (["index.mjs", "uploads.mjs", "checks.mjs", "study.css"].includes(name))
       return route.fulfill({
         path: path.join(assets, name),
         contentType: name.endsWith("css") ? "text/css" : "text/javascript",
@@ -440,5 +442,154 @@ for (const locale of ["zh-CN", "en-US"]) {
       2,
     );
     await page.evaluate(() => window.pageView.dispose());
+  });
+}
+
+for (const locale of ["zh-CN", "en-US"]) {
+  test(`claim checks and revocable practice in ${locale}`, async (t) => {
+    const page = await uploadPage(t, locale);
+    await page.evaluate(async (locale) => {
+      const { default: plugin } = await import("/index.mjs");
+      const history = [];
+      window.calls = [];
+      plugin.surfaces[0].mount(
+        document.querySelector("main").attachShadow({ mode: "open" }),
+        {
+          settings: { controlled_uploads: true, claim_checks: true },
+          locale,
+          signal: new AbortController().signal,
+          async callBackend(name, payload) {
+            calls.push({ name, payload });
+            if (name === "list_studies")
+              return {
+                items: [
+                  {
+                    study_id: "checked",
+                    capture_status: "complete",
+                    expires_at: Date.now() / 1000 + 600,
+                  },
+                ],
+              };
+            if (name === "revoke_practice") return { revoked: true };
+            if (name === "resolve_operand")
+              history.push({
+                selected: payload.candidate,
+                previous: history.at(-1)?.selected,
+              });
+            if (["begin_practice", "resolve_operand"].includes(name)) {
+              return {
+                review_id: "practice",
+                version: history.length,
+                history,
+                selected: history.at(-1)?.selected,
+                expires_at: Math.floor(Date.now() / 1000) + 60,
+                candidates: {
+                  "weekly-a": {
+                    baseline: "10",
+                    current: "8",
+                    draft: "-40",
+                    source: "-20",
+                  },
+                  "weekly-b": {
+                    baseline: "10",
+                    current: "9",
+                    draft: "-40",
+                    source: "-10",
+                  },
+                },
+              };
+            }
+            if (name === "begin_upload")
+              return { batch_id: "batch", source_ids: ["source"] };
+            if (name === "append_upload_chunk") return { next_index: 1 };
+            if (name === "seal_upload") return {};
+            if (name === "start_study")
+              return {
+                study_id: "checked",
+                capture_status: "pending",
+                check_status: "pending",
+                expires_at: Date.now() / 1000 + 600,
+              };
+            if (name === "wait_for_checks" || name === "get_study")
+              return {
+                study_id: "checked",
+                live_checks:
+                  name === "wait_for_checks"
+                    ? [
+                        {
+                          inputs: ["10", "8"],
+                          draft: "-40",
+                          source: "-20",
+                          operation: "percent_change",
+                          lines: [5, 5],
+                        },
+                      ]
+                    : undefined,
+                capture_status: "complete",
+                check_status: "completed",
+                checks: {
+                  source_match: { matched: 1 },
+                  operand_comparison: { mismatch: 1, match: 1 },
+                  draft_arithmetic: { match: 1 },
+                  source_arithmetic: { mismatch: 1 },
+                  semantic_review: { unreviewed: 1 },
+                },
+                findings: { current_miscopied: 1 },
+                expires_at: Date.now() / 1000 + 600,
+              };
+            throw Error(name);
+          },
+        },
+      );
+    }, locale);
+    await page.locator("#practice summary").click();
+    await page.locator("#begin-practice").click();
+    await expect(page.locator("#preview")).toContainText("-20%");
+    await page.locator("#resolve").click();
+    await expect(page.locator("#practice li")).toHaveCount(1);
+    await page.locator("#practice select").selectOption("weekly-b");
+    await expect(page.locator("#preview")).toContainText("-10%");
+    await page.locator("#resolve").click();
+    await expect(page.locator("#practice li")).toHaveCount(2);
+    await page.locator("#revoke").click();
+    await expect(page.locator("#preview")).toHaveCount(0);
+    await page.locator("#use-files").check();
+    await expect(page.locator("#check-claims")).not.toBeChecked();
+    await page.locator("#files").setInputFiles({
+      name: "weekly.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("Example"),
+    });
+    await page.locator("#slots .text").first().click();
+    await page.locator("#check-claims").check();
+    await page.locator("[name=question]").fill("Compare");
+    await page.locator("[name=opt]").check();
+    await page.locator("[type=submit]").click();
+    await expect(page.locator("#checks dt")).toHaveCount(5);
+    const live = page.locator("#live-results");
+    await expect(live).toContainText("10 → 8");
+    await expect(live).toContainText("-40%");
+    await expect(live).toContainText("-20%");
+    assert.equal(
+      await page.evaluate(
+        () =>
+          calls.find((c) => c.name === "wait_for_checks").payload.request_id ===
+          calls.find((c) => c.name === "start_study").payload.request_id,
+      ),
+      true,
+    );
+    await page.locator("#recent").selectOption("checked");
+    await expect(live).toHaveCount(0);
+    await expect(page.locator("#checks dt")).toHaveCount(5);
+    await expect(page.locator("#checks")).toContainText(
+      locale === "zh-CN" ? "本期值抄录不符" : "Current value differs",
+    );
+    assert.equal(
+      await page.evaluate(
+        () => calls.find((c) => c.name === "start_study").payload.claim_checks,
+      ),
+      true,
+    );
+    await expect(page.locator("#check-claims")).not.toBeChecked();
   });
 }

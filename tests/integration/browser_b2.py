@@ -29,8 +29,13 @@ def browser_check(client, plugin, weekly):
                     response = client.get(path)
                 response.raise_for_status()
                 send(dict(id=request["id"], body=response.text, contentType=response.headers["content-type"]))
-            assert proc.wait(timeout=10) == 0 and chunks == 3
+            assert proc.wait(timeout=10) == 0 and chunks == (1 if plugin["settings"].get("claim_checks") else 3)
         finally:
             if proc.poll() is None:
                 proc.kill()
-    print("Browser to signed-in Gateway: full control and two-chunk partial result")
+    print(
+        "Browser to signed-in Gateway",
+        "claim checks and revocable resolution"
+        if plugin["settings"].get("claim_checks")
+        else "full control and two-chunk partial result",
+    )

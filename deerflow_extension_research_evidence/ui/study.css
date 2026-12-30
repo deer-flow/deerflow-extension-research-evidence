@@ -132,3 +132,32 @@ aside h2 {
 #details {
   overflow-wrap: anywhere;
 }
+
+#practice,
+#checks:not(:empty) {
+  margin-top: 1.2rem;
+  padding-block: 0.75rem;
+  border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+#practice summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#practice p,
+#practice select,
+#checks small {
+  display: block;
+  margin-top: 0.65rem;
+}
+#checks dl {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 1fr;
+  gap: 0.45rem 1rem;
+}
+#checks dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#checks strong {
+  color: light-dark(#98442b, #ffc0a1);
+}

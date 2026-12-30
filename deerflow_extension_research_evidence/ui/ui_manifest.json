@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
   "entry": "index.mjs",
-  "files": ["index.mjs", "study.css", "uploads.mjs"]
+  "files": ["index.mjs", "study.css", "uploads.mjs", "checks.mjs"]
 }
