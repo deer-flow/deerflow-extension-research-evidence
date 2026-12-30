@@ -196,6 +196,7 @@ def normal_turn(client, model, thread, responses, **options):
     body = {"assistant_id": "lead_agent", "input": PROMPT, "context": CONTEXT, "stream_mode": ["values"]}
     response = client.post(f"/api/threads/{thread}/runs/stream", json={**body, **options}).raise_for_status()
     run = response.headers["content-location"].rstrip("/").split("/")[-1]
+    client.portal.call(probe.wait_for_stop, run)
     assert run in probe.stops and run not in probe.observed
     return run
 
@@ -316,7 +317,7 @@ def check_interrupt(client, _model):
         client.post(f"/api/threads/{thread}/runs/{run}/cancel?wait=true&action=interrupt").raise_for_status()
         data = journal(client, thread, run)
         assert data["status"]["status"] == "interrupted"
-        assert probe.stops[run].stop.status == "interrupted"
+        assert client.portal.call(probe.wait_for_stop, run).stop.status == "interrupted"
         assert candidate(data) is None
 
     with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=WaitingModel(responses=[])):
@@ -359,7 +360,8 @@ def check_later_turns(client, model, thread, run, receipt, confirmed):
     model.responses = [AIMessage(content="Unrelated")]
     mismatch = client.post(f"/api/b0/research/{thread}?mismatched_key=true", json=receipt).raise_for_status().json()
     assert mismatch["status"] == "success"
-    assert mismatch["run_id"] in probe.stops and mismatch["run_id"] not in probe.observed
+    assert probe.stops[mismatch["run_id"]].stop.status == "success"
+    assert mismatch["run_id"] not in probe.observed
     status, reason = probe.skipped[mismatch["run_id"]]
     assert status == 422 and reason
     later = normal_turn(

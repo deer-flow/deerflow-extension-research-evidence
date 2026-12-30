@@ -1,5 +1,7 @@
 """Gateway contributions for synthetic B0 runs only. Excluded from the wheel."""
 
+import asyncio
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from uuid import uuid4
 
@@ -104,6 +106,13 @@ class Probe:
         self.observed: dict[str, Observation] = {}
         self.skipped: dict[str, tuple[int, str]] = {}
         self.stops: dict[str, TaskInfo] = {}
+        self.stop_events = defaultdict(asyncio.Event)
+
+    async def wait_for_stop(self, run_id):
+        # A terminal run status can become visible before the lifecycle observer runs.
+        async with asyncio.timeout(10):
+            await self.stop_events[run_id].wait()
+        return self.stops[run_id]
 
     def contribute_middlewares(self, app_store, ctx):
         return [
@@ -130,11 +139,14 @@ class Probe:
         self.observed[info.run_id] = seen
 
     async def on_task_stop(self, app_store, task_store, info, outcome):
+        if info.kind != "lead":
+            return
         self.stops[info.run_id] = info
         seen = task_store.get(Observation)
         if seen is not None:
             seen.stopped = info
             seen.events.append("stop")
+        self.stop_events[info.run_id].set()
 
 
 class SyntheticProvider:
@@ -203,8 +215,11 @@ async def research(thread: str, request: Request, receipt: dict, mismatched_key:
             idempotency_key=uuid4().hex if mismatched_key else admission.key,
             artifact_imports=[receipt],
         )
-        # Withhold the admission reply from the probe until all worker hooks finish.
+        # Delay acknowledgement until the lead stop callback. A bad receipt
+        # is rejected before the host starts a lead task.
         end = await admission.runs.wait(thread_id=thread, run_id=run.run_id, timeout=30)
+        if end.status in ("success", "interrupted"):
+            await probe.wait_for_stop(run.run_id)
         if run.run_id in probe.observed:
             probe.observed[run.run_id].events.append("ack")
         return asdict(end)
