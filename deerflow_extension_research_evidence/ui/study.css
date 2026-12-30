@@ -99,3 +99,36 @@ aside h2 {
 [role="alert"] {
   color: light-dark(#a53b12, #ffc0a1);
 }
+
+[hidden] {
+  display: none !important;
+}
+#upload,
+#slots fieldset {
+  min-width: 0;
+  margin: 0.75rem 0;
+}
+#files,
+#slots legend {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#slots textarea {
+  padding: 0.55rem;
+  font:
+    14px/1.55 ui-monospace,
+    monospace;
+}
+#slots ul {
+  padding-left: 1.4rem;
+}
+#slots li button {
+  background: none;
+  color: inherit;
+  padding: 0.25rem;
+  margin: 0;
+  text-decoration: underline;
+}
+#details {
+  overflow-wrap: anywhere;
+}

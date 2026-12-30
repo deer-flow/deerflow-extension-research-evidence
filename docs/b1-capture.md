@@ -2,6 +2,8 @@
 
 [Issue #3 and the bilingual implementation plan](https://github.com/deer-flow/deerflow-extension-research-evidence/issues/3#issuecomment-8216286235) · [B0 matrix](b0-capability-matrix.md) · [Stage B](https://github.com/bytedance/deer-flow/issues/9752)
 
+The following contract describes the default sample mode. [B2 controlled uploads](b2-source-mapping.md) adds a separate operator switch, four upload actions and a second input form for `start_study`. The B1 sample does not acquire B2 revision evidence.
+
 B1 records which selected passages survived tool processing in one authenticated lead run. It never issues a verified report. Use only public synthetic data, including in your question. [Stage D](https://github.com/bytedance/deer-flow/issues/9754#issuecomment-8215118294) tracks a host sharing issue. The host journal and an imported share can retain tool text omitted from the model input. Removing an extension record does not erase host messages, uploads or imported copies.
 
 ## Deployment

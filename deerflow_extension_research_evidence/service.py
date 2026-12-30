@@ -16,6 +16,7 @@ from deerflow_extension_api import (
 
 from .observer import Capture, VisibleObserver
 from .selection import Selection
+from .sources import Batch, Uploads
 from .store import Store
 
 LIFETIME = 300
@@ -28,7 +29,7 @@ class Admission:
     thread: str
     key: str
     runs: AgentRuns
-    selection: Selection
+    selection: Selection | Batch
     deadline: float = field(default_factory=lambda: time.monotonic() + LIFETIME)
     ack: str | None = None
     capture: Capture | None = None
@@ -46,7 +47,8 @@ class Admission:
 
 
 class ResearchService:
-    def __init__(self, directory):
+    def __init__(self, directory, *, controlled_uploads=False):
+        self.uploads = Uploads() if controlled_uploads else None
         self.store = Store(directory)
         self.active: dict[str, Admission] = {}
         self.ready = False
@@ -75,6 +77,10 @@ class ResearchService:
             for entry in self.active.values():
                 entry.discard()
             self.active.clear()
+            if self.uploads:
+                for batch in tuple(self.uploads.batches.values()):
+                    self.uploads.release(batch)
+                await asyncio.gather(*self.uploads.indexing, return_exceptions=True)
             try:
                 await self.store.call(self.store.close)
             finally:
@@ -128,16 +134,24 @@ class ResearchService:
         if info != entry.capture.info or task_store.get(Capture) is not entry.capture:
             return
         entry.capture.seal()
+        self.release_upload(entry)
         entry.stopped = info
         entry.next_check = 0
         self.wake.set()
 
     async def _finish(self, entry, run_status, status, reasons, capture=None):
-        await self.store.call(self.store.finish, entry.study, run_status, status, reasons, capture)
+        evidence = await self.store.call(self.store.finish, entry.study, run_status, status, reasons, capture)
         self.remove(entry)
+        # Reserved for B3 in the same authorized finalization. Never cache for replay.
+        return evidence
+
+    def release_upload(self, entry):
+        if self.uploads and isinstance(entry.selection, Batch):
+            self.uploads.release(entry.selection)
 
     def remove(self, entry):
         entry.discard()
+        self.release_upload(entry)
         if self.active.get(entry.thread) is entry:
             self.active.pop(entry.thread)
 
@@ -192,7 +206,10 @@ class ResearchService:
         detail = entry.stopped.stop if entry.stopped else None
         reasons = set(cap.reasons) if cap and entry.stopped else set()
         if cap and detail and not cap.incarnation:
-            reasons.add("identity_gap")
+            if isinstance(entry.selection, Batch) and not reasons:
+                reasons.add("no_eligible_read")
+            else:
+                reasons.add("identity_gap")
         if not clean_run:
             reasons.add("unclean_stop")
             status = {"waiting_for_input": "paused", "interrupted": "interrupted"}.get(run.status, "failed")
@@ -200,7 +217,7 @@ class ResearchService:
         elif not cap or not detail or not detail.persisted or detail.status != run.status:
             reasons.add(entry.rejected.get(entry.ack, "unconfirmed_stop" if cap else "missing_lifecycle"))
             await self._finish(entry, run.status, "incomplete", reasons)
-        elif "identity_gap" in reasons:
+        elif "identity_gap" in reasons or not cap.incarnation:
             failed = reasons & {"tool_error", "collector_error", "parse_error"}
             await self._finish(entry, run.status, "failed" if failed else "incomplete", reasons)
         else:
@@ -214,7 +231,7 @@ class ResearchService:
             elif state.get("next") != [] or not state.get("checkpoint_id"):
                 await self._finish(entry, run.status, "incomplete", reasons | {"unconfirmed_checkpoint"})
             else:
-                await self._finish(entry, run.status, "complete", reasons, cap)
+                return await self._finish(entry, run.status, "complete", reasons, cap)
 
     async def _process(self, entry):
         try:
@@ -235,6 +252,8 @@ class ResearchService:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), 1)
             self.wake.clear()
+            if self.uploads:
+                self.uploads.expire()
             await asyncio.gather(*(self._process(item) for item in tuple(self.active.values())))
             if time.monotonic() >= next_cleanup:
                 with suppress(Exception):

@@ -1,7 +1,6 @@
 """Session-only actions. The model has no registration or authorization tools."""
 
 import asyncio
-import re
 from contextlib import suppress
 from uuid import uuid4
 
@@ -9,13 +8,8 @@ from deerflow_extension_api import AgentRunError
 
 from .selection import FIXTURE, PASSAGES, SOURCE, SOURCE_DIGEST, Selection
 from .service import TERMINAL, Admission
+from .sources import identifier, require
 from .store import unavailable
-
-
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value):
-        raise ValueError("Invalid identifier")
-    return value
 
 
 class Actions:
@@ -95,6 +89,7 @@ class Actions:
         if entry:
             entry.cancelled = True
             entry.discard()
+            self.service.release_upload(entry)
         return await self._cancel_run(runs, view, entry)
 
     async def _cancel_run(self, runs, view, entry):
@@ -126,35 +121,77 @@ class Actions:
         except Exception:
             return self._local_view(view) | {"host_cancel": "unconfirmed"}
 
+    def _uploads(self, ctx):
+        owner, _ = self.session(ctx)
+        if self.service.uploads is None or ctx.settings.get("controlled_uploads") is not True:
+            raise AgentRunError(403, "Controlled uploads disabled")
+        return self.service.uploads, owner
+
+    async def begin_upload(self, payload, ctx):
+        uploads, owner = self._uploads(ctx)
+        return uploads.begin(owner, payload)
+
+    async def append_upload_chunk(self, payload, ctx):
+        uploads, owner = self._uploads(ctx)
+        return uploads.append(owner, payload)
+
+    async def seal_upload(self, payload, ctx):
+        uploads, owner = self._uploads(ctx)
+        return await uploads.seal(owner, payload)
+
+    async def discard_upload(self, payload, ctx):
+        uploads, owner = self._uploads(ctx)
+        return uploads.discard(owner, payload)
+
     async def start_study(self, payload, ctx):
         owner, runs = self.session(ctx)
-        if (
-            set(payload) != {"request_id", "opt_in", "question", "fixture_id", "selected"}
-            or payload["opt_in"] is not True
-            or payload["fixture_id"] != FIXTURE
-        ):
-            raise ValueError("Select the B1 fixture and opt in")
-        question = payload["question"]
-        selected = payload["selected"]
-        if (
-            not isinstance(question, str)
-            or not question.strip()
-            or len(question) > 4000
-            or not isinstance(selected, list)
-            or not 1 <= len(selected) <= len(PASSAGES)
-            or any(not isinstance(s, str) or s not in PASSAGES for s in selected)
-            or len(set(selected)) != len(selected)
-        ):
-            raise ValueError("Invalid study")
-        selected = tuple(k for k in PASSAGES if k in selected)
+        if "upload_id" in payload or "upload_path" in payload:
+            raise AgentRunError(422, "unverifiable_upload")
+        question = payload.get("question")
+        require(
+            payload.get("opt_in") is True and isinstance(question, str) and question.strip() and len(question) <= 4000
+        )
+        batch = batch_id = None
+        if "batch_id" in payload:
+            require(set(payload) == {"request_id", "opt_in", "question", "batch_id"})
+            uploads, _ = self._uploads(ctx)
+            batch_id = identifier(payload["batch_id"])
+            uploads.expire()
+            batch = uploads.batches.get(batch_id)
+            if batch and (batch.owner != owner or batch.state != "sealed"):
+                batch = None
+            # A completed retry can outlive the volatile batch.
+            selected = batch.selected if batch else ()
+        else:
+            require(
+                set(payload) == {"request_id", "opt_in", "question", "fixture_id", "selected"}
+                and payload["fixture_id"] == FIXTURE
+            )
+            selected = payload["selected"]
+            require(
+                isinstance(selected, list)
+                and 1 <= len(selected) <= len(PASSAGES)
+                and all(isinstance(v, str) and v in PASSAGES for v in selected)
+                and len(set(selected)) == len(selected)
+            )
+            selected = tuple(k for k in PASSAGES if k in selected)
         # Know our own ID even if cancellation races the executor's COMMIT.
         # A duplicate request belongs to the original action and must never be abandoned here.
         proposed = uuid4().hex
         try:
             study, key = await self.store.call(
-                self.store.reserve, proposed, owner, identifier(payload["request_id"]), question, selected
+                self.store.reserve,
+                proposed,
+                owner,
+                identifier(payload["request_id"]),
+                question,
+                selected,
+                batch_id,
+                batch.digest if batch else None,
             )
         except asyncio.CancelledError:
+            if batch and batch.state == "sealed":
+                uploads.release(batch)
             with suppress(Exception):
                 await self.store.call(self.store.finish, proposed, "unknown", "incomplete", {"admission_failed"})
             raise
@@ -162,34 +199,55 @@ class Actions:
             return await self.get_study({"study_id": study}, ctx)
 
         entry = None
+        receipts = []
         try:
+            if batch:
+                require(uploads.lookup(owner, batch_id) is batch and batch.state == "sealed")
+                batch.state = "active"
             thread = await runs.create_thread()
-            receipt = await runs.import_artifact(thread_id=thread, filename="quarter.md", content=SOURCE)
-            if (
-                receipt["sha256"] != SOURCE_DIGEST
-                or receipt["size"] != len(SOURCE)
-                or not receipt["path"]
-                or not isinstance(receipt["path"], str)
-            ):
-                raise ValueError("Invalid import")
-            path = receipt["path"]
-            if not await self.store.call(self.store.prepare, study, thread, path):
+            if batch:
+                for source in batch.sources:
+                    receipt = await runs.import_artifact(
+                        thread_id=thread, filename=source.alias, content=bytes(source.raw)
+                    )
+                    source.bind(receipt)
+                    receipts.append(receipt)
+                require(len({s.path for s in batch.sources}) == len(receipts))
+                selection = batch
+                path = None
+                hint = batch.prompt()
+            else:
+                receipt = await runs.import_artifact(thread_id=thread, filename="quarter.md", content=SOURCE)
+                if (
+                    receipt["sha256"] != SOURCE_DIGEST
+                    or receipt["size"] != len(SOURCE)
+                    or not receipt["path"]
+                    or not isinstance(receipt["path"], str)
+                ):
+                    raise ValueError("Invalid import")
+                path = receipt["path"]
+                receipts = [receipt]
+                selection = Selection(path, selected)
+                hint = f"Synthetic quarterly sample: {path}\nSelected passages: {', '.join(selected)}."
+            if not await self.store.call(self.store.prepare, study, thread, path, batch):
+                if batch:
+                    uploads.release(batch)
                 return await self.store.call(self.store.read, owner, study)
             if thread in self.service.active:
                 raise AgentRunError(429, "Study capacity reached")
-            entry = Admission(study, thread, key, runs, Selection(path, selected))
+            entry = Admission(study, thread, key, runs, selection)
             self.service.active[thread] = entry
             current = await self.store.call(self.store.read, owner, study)
             if entry.cancelled or current["capture_status"] != "pending":
                 self.service.remove(entry)
                 return current
-            prompt = f"{question}\n\nSynthetic quarterly sample: {path}\nSelected passages: {', '.join(selected)}."
+            prompt = f"{question}\n\n{hint}"
             run = await runs.start(
                 thread_id=thread,
                 input={"messages": [{"role": "user", "content": prompt}]},
                 context={"subagent_enabled": False, "is_plan_mode": False},
                 idempotency_key=key,
-                artifact_imports=[receipt],
+                artifact_imports=receipts,
             )
             if (
                 run.thread_id != thread
@@ -204,11 +262,16 @@ class Actions:
         except (Exception, asyncio.CancelledError) as error:
             if entry:
                 self.service.remove(entry)
+            elif batch:
+                uploads.release(batch)
             reason = "admission_unknown" if entry else "admission_failed"
             if isinstance(error, AgentRunError):
                 reason = "over_budget" if error.status_code == 429 else "admission_failed"
+            reasons = {reason}
+            if batch and receipts:
+                reasons.add("host_copy_may_remain")
             with suppress(Exception):
-                await self.store.call(self.store.finish, study, "unknown", "incomplete", {reason})
+                await self.store.call(self.store.finish, study, "unknown", "incomplete", reasons)
             if isinstance(error, asyncio.CancelledError):
                 raise
         view = await self.store.call(self.store.read, owner, study)

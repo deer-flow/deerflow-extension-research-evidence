@@ -25,7 +25,7 @@ for (const locale of ["zh-CN", "en-US"]) {
           contentType: "text/html",
           body: "<main></main>",
         });
-      if (["index.mjs", "study.css"].includes(file))
+      if (["index.mjs", "uploads.mjs", "study.css"].includes(file))
         return route.fulfill({
           path: path.join(assets, file),
           contentType: file.endsWith(".css") ? "text/css" : "text/javascript",
@@ -184,5 +184,176 @@ for (const locale of ["zh-CN", "en-US"]) {
     await page.evaluate(() => window.component.dispose());
     await expect(page.locator("section")).toHaveCount(0);
     assert.deepEqual(errors, []);
+  });
+}
+
+for (const locale of ["zh-CN", "en-US"]) {
+  test(`controlled upload, duplicate chunks, lost start response and privacy in ${locale}`, async (t) => {
+    const browser = await chromium.launch({
+      channel: process.env.B1_CHROME_CHANNEL,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({
+      viewport: { width: locale === "zh-CN" ? 390 : 960, height: 830 },
+    });
+    await page.route("**/*", (route) => {
+      const name = new URL(route.request().url()).pathname.slice(1);
+      if (!name)
+        return route.fulfill({
+          contentType: "text/html",
+          body: "<main></main>",
+        });
+      if (["index.mjs", "uploads.mjs", "study.css"].includes(name))
+        return route.fulfill({
+          path: path.join(assets, name),
+          contentType: name.endsWith("css") ? "text/css" : "text/javascript",
+        });
+      return route.abort();
+    });
+    await page.goto("https://sample.invalid/");
+    await page.evaluate(async (locale) => {
+      const { default: plugin } = await import("/index.mjs");
+      window.calls = [];
+      const root = document
+        .querySelector("main")
+        .attachShadow({ mode: "open" });
+      window.pageView = plugin.surfaces[0].mount(root, {
+        settings: { controlled_uploads: true },
+        locale,
+        signal: new AbortController().signal,
+        async callBackend(name, payload) {
+          calls.push([name, structuredClone(payload)]);
+          switch (name) {
+            case "list_studies":
+              return { items: [] };
+            case "begin_upload":
+              return { batch_id: "batch", source_ids: ["one", "two"] };
+            case "discard_upload":
+              return { discarded: true };
+            case "append_upload_chunk":
+              if (window.slow)
+                await new Promise((resolve) => {
+                  window.resume = resolve;
+                });
+              if (calls.filter(([n]) => n === name).length === 1) throw Error();
+              return { next_index: payload.index + 1 };
+            case "seal_upload":
+              return {};
+            case "start_study":
+              if (calls.filter(([n]) => n === name).length === 1) throw Error();
+              return {
+                study_id: "study",
+                selected_count: 3,
+                covered_count: 2,
+                context_count: 1,
+                revision_count: 0,
+                capture_status: "partial",
+                expires_at: 1900000000,
+                replay_status: "access_unverifiable",
+                reason_codes: ["missing_operand"],
+              };
+            default:
+              throw Error(name);
+          }
+        },
+      });
+    }, locale);
+    await page.locator("#use-files").check();
+    const md = Buffer.from(
+      "# M (ms)\r\n\r\n| Team | W1 | W2 |\r\n| --- | --- | --- |\r\n| A | 10 | 8 |\r\n" +
+        "x".repeat(131072),
+    );
+    const txt = Buffer.from("\ufeff😀abcd123\r\n");
+    await page.locator("#files").setInputFiles(
+      [md, txt].map((buffer, i) => ({
+        name: i ? "input.txt" : "input.md",
+        mimeType: "text/plain",
+        buffer,
+      })),
+    );
+    const previews = page.locator("#slots textarea");
+    await expect(previews).toHaveCount(2);
+    await previews
+      .nth(0)
+      .evaluate((el) =>
+        el.setSelectionRange(el.value.indexOf("| A"), el.value.indexOf("| A")),
+      );
+    await page.locator(".table").first().click();
+    await previews
+      .nth(1)
+      .evaluate((el) =>
+        el.setSelectionRange(
+          el.value.indexOf("123"),
+          el.value.indexOf("123") + 3,
+        ),
+      );
+    await page.locator(".text").last().click();
+    await page.locator("[name=question]").fill("Compare the weeks");
+    const start = page.locator("[type=submit]");
+    await expect(start).toBeDisabled();
+    assert.deepEqual(await page.evaluate(() => calls.map((c) => c[0])), [
+      "list_studies",
+    ]);
+    await page.locator("[name=opt]").check();
+    for (let i = 0; i < 3; i++) {
+      await start.click();
+      if (i !== 2) await expect(start).toBeEnabled();
+    }
+    await expect(page.locator("output")).toContainText("2 / 3");
+    await expect(page.locator("#details")).toContainText("1 / 3");
+    await expect(page.locator("#reason")).toContainText(
+      locale === "zh-CN" ? "缺少操作数" : "Missing operand",
+    );
+    await expect(previews).toHaveCount(0);
+    const calls = await page.evaluate(() => window.calls);
+    const on = (name) => calls.filter((c) => c[0] === name).map((c) => c[1]);
+    assert.equal(on("begin_upload").length, 1);
+    const [one, two] = on("begin_upload")[0].files;
+    assert.deepEqual(one.selections, [
+      { kind: "table", line: 5, context: true },
+    ]);
+    assert.deepEqual(two.selections, [
+      { kind: "text", line: 1, start_column: 7, end_column: 10 },
+    ]);
+    const [a, retry, b, c] = on("append_upload_chunk");
+    assert.deepEqual(a, retry);
+    assert.deepEqual(
+      Buffer.concat([a, b].map((x) => Buffer.from(x.data, "base64"))),
+      md,
+    );
+    assert.deepEqual(Buffer.from(c.data, "base64"), txt);
+    assert.ok(JSON.stringify(a).length < 256 * 1024);
+    assert.equal(on("seal_upload").length, 1);
+    const starts = on("start_study");
+    assert.equal(starts.length, 2);
+    assert.deepEqual(starts[0], starts[1]);
+    assert.equal(starts[0].batch_id, "batch");
+    assert.ok(!starts[0].fixture_id);
+    await page.evaluate(() => (window.slow = true));
+    await page.locator("#files").setInputFiles({
+      name: "again.md",
+      mimeType: "text/markdown",
+      buffer: md,
+    });
+    await page.locator(".text").click();
+    await page.locator("[name=opt]").check();
+    await start.click();
+    await page.waitForFunction(() => !!window.resume);
+    await page.locator("#abort-upload").click();
+    await page.evaluate(() => window.resume());
+    await expect(page.locator("[name=opt]")).not.toBeChecked();
+    assert.deepEqual(
+      await page.evaluate(() =>
+        calls.filter((c) => c[0] === "discard_upload").map((c) => c[1]),
+      ),
+      [{ batch_id: "batch" }],
+    );
+    assert.equal(
+      await page.evaluate(
+        () => calls.filter((c) => c[0] === "start_study").length,
+      ),
+      2,
+    );
+    await page.evaluate(() => window.pageView.dispose());
   });
 }

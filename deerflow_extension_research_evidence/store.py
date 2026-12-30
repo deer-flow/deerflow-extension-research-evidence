@@ -13,21 +13,28 @@ from uuid import uuid4
 
 from deerflow_extension_api import AgentRunError
 
+from . import mapping
+from .sources import Batch
 from .selection import FIXTURE, PASSAGES, SOURCE_DIGEST
 
 MAX_ACTIVE = 16
 RETENTION = 24 * 3600
 PAGE_SIZE = 20
-SCHEMA = """
+STUDIES = """
 CREATE TABLE IF NOT EXISTS studies (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
-    execution_key TEXT NOT NULL UNIQUE, fixture TEXT NOT NULL, source_digest TEXT NOT NULL,
+    execution_key TEXT NOT NULL UNIQUE, fixture TEXT, source_digest TEXT,
     selected TEXT NOT NULL, expires INTEGER NOT NULL,
     thread TEXT, path TEXT, incarnation TEXT, run TEXT, task TEXT,
     acknowledged INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
     run_status TEXT NOT NULL DEFAULT 'pending', capture_status TEXT NOT NULL DEFAULT 'pending',
+    batch TEXT UNIQUE, manifest_digest TEXT,
     UNIQUE(owner, request), UNIQUE(thread, incarnation, run, task)
 );
+"""
+SCHEMA = (
+    STUDIES
+    + """
 CREATE TABLE IF NOT EXISTS observations (
     study TEXT REFERENCES studies(id) ON DELETE CASCADE,
     message TEXT NOT NULL, digest TEXT, transforms TEXT NOT NULL, status TEXT NOT NULL,
@@ -45,6 +52,7 @@ CREATE TABLE IF NOT EXISTS gaps (
     PRIMARY KEY(study, reason)
 );
 """
+)
 
 
 def unavailable():
@@ -83,9 +91,11 @@ class Store:
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA secure_delete=ON")
-            self.db.executescript(SCHEMA)
+            self._migrate()
             self.expire()
             with self.db:
+                self.db.execute("""DELETE FROM study_sources WHERE study IN
+                    (SELECT id FROM studies WHERE capture_status='pending')""")
                 self.db.execute("""INSERT OR IGNORE INTO gaps SELECT id,'restart_gap'
                     FROM studies WHERE capture_status='pending'""")
                 self.db.execute("""UPDATE studies SET capture_status='incomplete',
@@ -94,6 +104,31 @@ class Store:
         except Exception:
             self.close()
             raise
+
+    def _migrate(self):
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 2:
+            raise ValueError("Unsupported ledger version")
+        existing = self.db.execute("PRAGMA table_info(studies)").fetchall()
+        # Replace the parent only. Child constraints must continue to point at studies.
+        migrate = ""
+        if existing and "batch" not in {c["name"] for c in existing}:
+            migrate = (
+                STUDIES.replace("studies (", "studies_v2 (")
+                + """
+                INSERT INTO studies_v2 SELECT *,NULL,NULL FROM studies;
+                DROP TABLE studies;
+                ALTER TABLE studies_v2 RENAME TO studies;
+            """
+            )
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with self.db:
+                self.db.executescript("BEGIN IMMEDIATE;" + migrate + SCHEMA + mapping.SCHEMA + "PRAGMA user_version=2;")
+                if self.db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise ValueError("Invalid ledger migration")
+        finally:
+            self.db.execute("PRAGMA foreign_keys=ON")
 
     def close(self):
         if hasattr(self, "db"):
@@ -115,15 +150,26 @@ class Store:
             if study not in active:
                 self.finish(study, "unknown", "incomplete", {"admission_unknown"})
 
-    def reserve(self, study, owner, request, question, selected):
-        payload = json.dumps([FIXTURE, question, selected], ensure_ascii=False).encode()
-        fingerprint = hmac.new(self.secret, payload, "sha256").hexdigest()
+    def reserve(self, study, owner, request, question, selected, batch=None, digest=None):
         with self.db:
             old = self.db.execute("SELECT * FROM studies WHERE owner=? AND request=?", (owner, request)).fetchone()
+            if batch:
+                if old:
+                    digest = old["manifest_digest"]
+                payload = [batch, question, digest]
+            else:
+                payload = [FIXTURE, question, selected]
+            fingerprint = hmac.new(self.secret, json.dumps(payload, ensure_ascii=False).encode(), "sha256").hexdigest()
             if old:
-                if old["expires"] <= time.time() or not hmac.compare_digest(old["fingerprint"], fingerprint):
+                if (
+                    old["batch"] != batch
+                    or old["expires"] <= time.time()
+                    or not hmac.compare_digest(old["fingerprint"], fingerprint)
+                ):
                     raise AgentRunError(409, "request_conflict")
                 return old["id"], None
+            if batch and (not digest or self.db.execute("SELECT 1 FROM studies WHERE batch=?", (batch,)).fetchone()):
+                raise unavailable()
             # Count pending admissions too, before creating threads or importing files.
             active = self.db.execute("SELECT count(*) FROM studies WHERE capture_status='pending'").fetchone()[0]
             if active >= MAX_ACTIVE:
@@ -131,25 +177,27 @@ class Store:
             key = uuid4().hex
             self.db.execute(
                 """INSERT INTO studies
-                (id,owner,request,fingerprint,execution_key,fixture,source_digest,selected,expires)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (id,owner,request,fingerprint,execution_key,fixture,source_digest,selected,expires,batch,manifest_digest)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     study,
                     owner,
                     request,
                     fingerprint,
                     key,
-                    FIXTURE,
-                    SOURCE_DIGEST,
+                    None if batch else FIXTURE,
+                    None if batch else SOURCE_DIGEST,
                     json.dumps(selected),
                     int(time.time()) + RETENTION,
+                    batch,
+                    digest,
                 ),
             )
             return study, key
 
-    def prepare(self, study, thread, path):
+    def prepare(self, study, thread, path, batch=None):
         with self.db:
-            return (
+            ready = (
                 self.db.execute(
                     """UPDATE studies SET thread=?,path=? WHERE id=? AND thread IS NULL
                 AND capture_status='pending' AND cancelled=0""",
@@ -157,6 +205,10 @@ class Store:
                 ).rowcount
                 == 1
             )
+
+            if ready and batch:
+                mapping.register(self.db, study, batch)
+            return ready
 
     def bind(self, study, thread, run, task=None):
         # The callback sets task, the action sets acknowledged. Either can arrive first.
@@ -181,7 +233,16 @@ class Store:
             raise unavailable()
         reasons = [r[0] for r in self.db.execute("SELECT reason FROM gaps WHERE study=? ORDER BY reason", (study,))]
         count = self.db.execute("SELECT COUNT(DISTINCT selector) FROM fragments WHERE study=?", (study,)).fetchone()[0]
+        extra = {}
+        if row["batch"]:
+            count, context, supported = self.db.execute(
+                "SELECT COUNT(*),COALESCE(SUM(context_complete),0),COALESCE(SUM(revision_supported),0) "
+                "FROM coverage WHERE study=?",
+                (study,),
+            ).fetchone()
+            extra = {"context_count": context, "revision_count": supported, "replay_status": "access_unverifiable"}
         return {
+            **extra,
             "study_id": study,
             "thread_id": row["thread"],
             "run_id": row["run"],
@@ -219,7 +280,9 @@ class Store:
                 (int(not delete_only), status, study, owner),
             )
             self.db.execute("DELETE FROM observations WHERE study=?", (study,))
+            self.db.execute("DELETE FROM study_sources WHERE study=?", (study,))
             self.db.execute("DELETE FROM gaps WHERE study=?", (study,))
+            self.db.execute("UPDATE studies SET selected='[]' WHERE id=? AND batch IS NOT NULL", (study,))
             self.db.execute("INSERT INTO gaps VALUES (?, ?)", (study, status))
             return self.read(owner, study)
 
@@ -240,6 +303,7 @@ class Store:
             if row is None:
                 return
             incarnation = None
+            evidence = None
             if capture is not None and time.monotonic() >= capture.deadline:
                 capture = None
                 status = "over_budget"
@@ -251,55 +315,73 @@ class Store:
                     and capture.incarnation
                     and row["acknowledged"]
                     and (row["thread"], row["run"], row["task"]) == (info.thread_id, info.run_id, info.task_id)
-                    and row["path"] == capture.selection.path
+                    and (
+                        (
+                            isinstance(capture.selection, Batch)
+                            and row["owner"] == capture.selection.owner
+                            and row["batch"] == capture.selection.id
+                            and row["manifest_digest"] == capture.selection.digest
+                        )
+                        or (
+                            not row["batch"]
+                            and not isinstance(capture.selection, Batch)
+                            and row["path"] == capture.selection.path
+                        )
+                    )
                     and run_status == "success"
                     and tuple(json.loads(row["selected"])) == capture.selection.selected
                 ):
                     raise ValueError("Unconfirmed binding")
                 incarnation = capture.incarnation
                 reasons = reasons | capture.reasons
-                covered = set()
-                for message in capture.conflicts:
-                    self.db.execute("INSERT INTO observations VALUES(?,?,NULL,'[]','conflict')", (study, message))
-                for message, item in capture.pending.items():
-                    outcome = "truncated" if item.transforms else "complete" if item.excerpts else "no_match"
-                    self.db.execute(
-                        "INSERT INTO observations VALUES(?,?,?,?,?)",
-                        (study, message, item.digest, json.dumps(item.transforms), outcome),
-                    )
-                    for selector, text in item.excerpts:
-                        covered.add(selector)
-                        self.db.execute(
-                            "INSERT INTO fragments VALUES(?,?,?,?,?,?)",
-                            (
-                                study,
-                                message,
-                                PASSAGES[selector],
-                                selector,
-                                text,
-                                hashlib.sha256(text.encode()).hexdigest(),
-                            ),
-                        )
-                if covered == set(capture.selection.selected):
-                    # Incidental reads cannot leave a selected passage missing. Keep
-                    # integrity and collector failures such as conflicting identities.
-                    reasons -= {"no_match", "truncated", "tool_error", "partial_result", "unknown_status"}
-                    status = "partial" if reasons else "complete"
-                elif covered:
-                    status = "partial"
-                    reasons.add("missing_selection")
-                elif "identity_conflict" in reasons:
-                    status = "conflict"
-                elif "over_budget" in reasons:
-                    status = "over_budget"
-                elif "truncated" in reasons:
-                    status = "truncated"
-                elif reasons & {"tool_error", "parse_error", "collector_error"}:
-                    status = "failed"
+                if row["batch"]:
+                    status, evidence = mapping.finalize(self.db, row, capture, reasons)
                 else:
-                    status = "no_match" if reasons <= {"no_match"} else "incomplete"
+                    covered = set()
+                    for message in capture.conflicts:
+                        self.db.execute("INSERT INTO observations VALUES(?,?,NULL,'[]','conflict')", (study, message))
+                    for message, item in capture.pending.items():
+                        outcome = "truncated" if item.transforms else "complete" if item.excerpts else "no_match"
+                        self.db.execute(
+                            "INSERT INTO observations VALUES(?,?,?,?,?)",
+                            (study, message, item.digest, json.dumps(item.transforms), outcome),
+                        )
+                        for selector, text in item.excerpts:
+                            covered.add(selector)
+                            self.db.execute(
+                                "INSERT INTO fragments VALUES(?,?,?,?,?,?)",
+                                (
+                                    study,
+                                    message,
+                                    PASSAGES[selector],
+                                    selector,
+                                    text,
+                                    hashlib.sha256(text.encode()).hexdigest(),
+                                ),
+                            )
+                    if covered == set(capture.selection.selected):
+                        # Incidental reads cannot leave a selected passage missing. Keep
+                        # integrity and collector failures such as conflicting identities.
+                        reasons -= {"no_match", "truncated", "tool_error", "partial_result", "unknown_status"}
+                        status = "partial" if reasons else "complete"
+                    elif covered:
+                        status = "partial"
+                        reasons.add("missing_selection")
+                    elif "identity_conflict" in reasons:
+                        status = "conflict"
+                    elif "over_budget" in reasons:
+                        status = "over_budget"
+                    elif "truncated" in reasons:
+                        status = "truncated"
+                    elif reasons & {"tool_error", "parse_error", "collector_error"}:
+                        status = "failed"
+                    else:
+                        status = "no_match" if reasons <= {"no_match"} else "incomplete"
+            if row["batch"] and capture is None:
+                self.db.execute("DELETE FROM study_sources WHERE study=?", (study,))
             self.db.executemany("INSERT OR IGNORE INTO gaps VALUES (?,?)", [(study, r) for r in reasons])
             self.db.execute(
                 "UPDATE studies SET run_status=?,capture_status=?,incarnation=? WHERE id=?",
                 (run_status, status, incarnation, study),
             )
+        return evidence
