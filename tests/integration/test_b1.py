@@ -3,13 +3,28 @@
 import os
 import subprocess
 import sys
+import tomllib
+from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 HERE = Path(__file__).resolve().parent
+
+
+def test_wheel_dependencies_match_locked_host():
+    # The shared CI workflow resolves dependencies at install time. Check the
+    # actual environment after that step, including the versions used by hooks.
+    backend = Path(os.environ.get("DEERFLOW_BACKEND", Path(sys.prefix).parent)).resolve()
+    lock = tomllib.loads((backend / "uv.lock").read_text())
+    package = tomllib.loads((HERE.parents[1] / "pyproject.toml").read_text())
+    for requirement in map(Requirement, package["project"]["dependencies"]):
+        installed = version(requirement.name)
+        assert installed in requirement.specifier
+        assert installed in {p["version"] for p in lock["package"] if p["name"] == requirement.name}
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["default-budget", "forced-truncation"])

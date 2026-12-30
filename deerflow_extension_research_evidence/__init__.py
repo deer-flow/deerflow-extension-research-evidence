@@ -31,7 +31,8 @@ def install(registry, config):
         enabled=True,
         frontend=BrowserAssets("research-evidence.v1", Path(__file__).parent / "ui"),
         backend=tuple(
-            BackendAction(name, getattr(actions, name)) for name in ("start_study", "get_study", "cancel_study")
+            BackendAction(name, getattr(actions, name))
+            for name in ("start_study", "get_study", "cancel_study", "list_studies", "delete_excerpts")
         ),
     )
     if registry.plugin(plugin) is not True:

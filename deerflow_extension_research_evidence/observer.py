@@ -63,6 +63,7 @@ class Observation:
     digest: str
     excerpts: tuple[tuple[str, str], ...]
     transforms: tuple[str, ...]
+    transform_digest: str
 
 
 def visible_result(msg, selection, window):
@@ -85,9 +86,20 @@ def visible_result(msg, selection, window):
     trail = msg.additional_kwargs.get("deerflow_tool_transforms", [])
     if not isinstance(trail, list) or len(trail) > MAX_OBSERVATIONS:
         raise ValueError("Unsupported transforms")
+    # Bound metadata work too. Preserve the full ordered trail only as a replay fingerprint.
+    for transform in trail:
+        if not isinstance(transform, dict) or len(transform) > 16:
+            raise ValueError("Unsupported transform")
+        for key, value in transform.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("Unsupported transform field")
+            size += len(key) + len(value)
+            if size > MAX_SCAN:
+                raise OverflowError
     transforms = tuple(t["kind"] for t in trail if t["kind"] in ("truncated", "externalized"))
     digest = hashlib.sha256(json.dumps(blocks, ensure_ascii=False).encode()).hexdigest()
-    return Observation(digest, selection.excerpts(blocks, window, bool(transforms)), transforms)
+    transform_digest = hashlib.sha256(json.dumps(trail, sort_keys=True).encode()).hexdigest()
+    return Observation(digest, selection.excerpts(blocks, window, bool(transforms)), transforms, transform_digest)
 
 
 @dataclass
@@ -144,6 +156,9 @@ class Capture:
             return
         if request.tool_call.get("name") != "read_file":
             return
+        args = request.tool_call.get("args")
+        if isinstance(args, dict) and isinstance(args.get("path"), str) and args["path"] != self.selection.path:
+            return
         window = self.selection.window(request)
         call_id = request.tool_call.get("id")
         if not window or not call_id:
@@ -170,7 +185,7 @@ class Capture:
             return
         old = self.pending.get(identity)
         if old is not None:
-            if old.digest != observed.digest:
+            if old != observed:
                 del self.pending[identity]
                 self.conflicts.add(identity)
                 self.reasons.add("identity_conflict")

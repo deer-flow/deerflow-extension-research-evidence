@@ -32,6 +32,12 @@ def test_operator_enable_registers_only_session_actions(tmp_path):
     assert not loaded.routers and not loaded.knowledge_providers
     [(_, plugin)] = loaded.plugins
     assert plugin.namespace == "research-evidence" and not plugin.tools
-    assert [action.name for action in plugin.backend] == ["start_study", "get_study", "cancel_study"]
+    assert {action.name for action in plugin.backend} == {
+        "start_study",
+        "get_study",
+        "cancel_study",
+        "list_studies",
+        "delete_excerpts",
+    }
     assert set(plugin.frontend.files) == {"index.mjs", "study.css"}
     assert not list(tmp_path.iterdir())

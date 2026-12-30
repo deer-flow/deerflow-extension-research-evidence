@@ -8,7 +8,7 @@ See the [capability matrix and reproducers](docs/b0-capability-matrix.md), [B0 i
 
 ## Reproduce B0
 
-This command runs the historical B0 probes and the B1 tests. The B1 Gateway scenarios enable only the installed extension. See the [B1 verification guide](docs/b1-capture.md#verification) for the optional browser tests.
+This recipe runs the historical B0 probes and the B1 Python tests. The B1 Gateway scenarios enable only the installed extension. Pull requests and pushes to `main` also run the [browser tests](docs/b1-capture.md#verification).
 
 Use Python 3.12, Git, uv and a POSIX host. Run from this repository's root. The subshell removes its temporary checkout and environment on exit. The SHA check accepts only the full hexadecimal development commit used for B0. Stable tags need a separate compatibility run. No external model, knowledge service or running Gateway is required.
 
@@ -37,11 +37,13 @@ Use Python 3.12, Git, uv and a POSIX host. Run from this repository's root. The 
 
 The [reviewed host](.github/deerflow-compatibility.toml) is DeerFlow `2.3.0-dev` at [`9e30379a`](https://github.com/bytedance/deer-flow/commit/9e30379a5581e3fa4c3b468732de9edc9f1b3ddb) with Extension API `0.2.16`. The package remains at `0.1.0`. B1 requires `deerflow-extension-api>=0.2.16,<0.3` and declares `0.2.16` on the entry point. CI also exercises other host revisions for compatibility. A skipped baseline check on another revision does not certify B0.
 
-The recipe installs the wheel with `--no-deps` after syncing this exact host. Its lock already provides the required framework packages and applies DeerFlow's dependency exclusions. When installing elsewhere, verify the declared dependencies against that environment.
+The local recipe uses `--no-deps` to preserve the host lock and its exclusions. The shared CI installer resolves dependencies again and may add transitive packages such as `orjson`. Both runs check every direct extension dependency against its declared range and the host's `uv.lock` after installation. This check covers the framework and API versions, not the entire transitive environment.
 
 For an existing isolated host environment, install the wheel there and set `DEERFLOW_BACKEND` to its absolute `backend` directory if the environment is outside `backend/.venv`. Run pytest with that environment's Python. Without host Git metadata, pytest reports the commit as unverified and skips baseline certification.
 
-The restart test runs two Gateway processes against the same temporary SQLite home. The default output budget, length cap and cancellation scenarios each use a fresh home. All use an in-process HTTP client, local accounts, a scripted model and a synthetic provider. The deliberately invalid receipt produces an expected `artifact_conflict` run.
+The B0 restart test uses one temporary SQLite home across two processes. Its default output budget, length cap and cancellation cases each use a fresh home. The deliberately invalid receipt produces an expected `artifact_conflict` run.
+
+B1 shares a home across default-budget capture, concurrent users, cancellation, a length cap and restart. Forced truncation runs in a separate home. Both suites use an in-process HTTP client, local accounts and scripted models.
 
 ## Operator configuration
 

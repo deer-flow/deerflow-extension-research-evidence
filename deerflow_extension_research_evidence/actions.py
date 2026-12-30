@@ -3,6 +3,7 @@
 import asyncio
 import re
 from contextlib import suppress
+from uuid import uuid4
 
 from deerflow_extension_api import AgentRunError
 
@@ -22,66 +23,108 @@ class Actions:
         self.service = service
         self.store = service.store
 
-    def session(self, ctx):
+    def session(self, ctx, *, local=False):
         if (
             ctx.interaction != "session"
             or not ctx.principal.user_id
             or ctx.principal.is_internal
             or ctx.settings.get("enabled") is not True
-            or ctx.agent_runs is None
+            or (not local and ctx.agent_runs is None)
         ):
             raise AgentRunError(403, "An authenticated session is required")
         if not self.service.ready:
             raise AgentRunError(503, "Study service unavailable")
         return ctx.principal.user_id, ctx.agent_runs
 
-    async def _lookup(self, payload, ctx):
-        owner, runs = self.session(ctx)
+    @staticmethod
+    def _study(payload):
         if set(payload) != {"study_id"}:
             raise ValueError("Expected study_id")
-        study = identifier(payload["study_id"])
-        view = await self.store.call(self.store.read, owner, study)
-        if view["run_id"]:
-            try:
-                run = await runs.get(thread_id=view["thread_id"], run_id=view["run_id"])
-            except AgentRunError:
-                raise unavailable() from None
-            if (run.run_id, run.thread_id) != (view["run_id"], view["thread_id"]):
-                raise unavailable()
-            view["run_status"] = run.status
-        return owner, runs, view
+        return identifier(payload["study_id"])
+
+    async def list_studies(self, payload, ctx):
+        owner, _ = self.session(ctx, local=True)
+        if set(payload) - {"before"}:
+            raise ValueError("Unexpected list parameter")
+        before = identifier(payload["before"]) if "before" in payload else None
+        return await self.store.call(self.store.recent, owner, before)
+
+    async def delete_excerpts(self, payload, ctx):
+        owner, _ = self.session(ctx, local=True)
+        view = await self.store.call(self.store.delete_excerpts, owner, self._study(payload))
+        return self._local_view(view)
+
+    @staticmethod
+    def _local_view(view):
+        return dict(view, thread_id=None, run_id=None, run_status="unknown")
+
+    @staticmethod
+    async def _status(runs, view):
+        async with asyncio.timeout(2):
+            run = await runs.get(thread_id=view["thread_id"], run_id=view["run_id"])
+        if (run.run_id, run.thread_id) != (view["run_id"], view["thread_id"]):
+            raise unavailable()
+        return run.status
 
     async def get_study(self, payload, ctx):
-        return (await self._lookup(payload, ctx))[2]
+        owner, runs = self.session(ctx)
+        view = await self.store.call(self.store.read, owner, self._study(payload))
+        if view["run_id"]:
+            try:
+                view["run_status"] = await self._status(runs, view)
+            except AgentRunError as error:
+                if error.status_code in (408, 429) or error.status_code >= 500:
+                    raise
+                raise unavailable() from None
+            except TimeoutError:
+                raise AgentRunError(503, "Study status unavailable") from None
+        if view["capture_status"] == "cancelled":
+            if not view["run_id"]:
+                view["host_cancel"] = "pending" if view["thread_id"] in self.service.active else "stopped"
+            else:
+                view["host_cancel"] = "stopped" if view["run_status"] in TERMINAL else "unconfirmed"
+        return view
 
     async def cancel_study(self, payload, ctx):
-        owner, runs, view = await self._lookup(payload, ctx)
+        owner, runs = self.session(ctx, local=True)
+        # The writer checks ownership, seals capture and returns the latest binding atomically.
+        view = await self.store.call(self.store.cancel, owner, self._study(payload))
         entry = self.service.active.get(view["thread_id"])
         if entry and entry.study != view["study_id"]:
             entry = None
         if entry:
             entry.cancelled = True
             entry.discard()
-        await self.store.call(self.store.cancel, owner, view["study_id"])
-        if view["run_id"] and view["run_status"] not in TERMINAL and view["capture_status"] != "cancelled":
-            await self._cancel_run(runs, view, entry)
-        else:
-            view["host_cancel"] = "stopped" if view["run_status"] in TERMINAL else "pending"
-        view.update(capture_status="cancelled", covered_count=0, reason_codes=["cancelled"])
-        return view
+        return await self._cancel_run(runs, view, entry)
 
-    @staticmethod
-    async def _cancel_run(runs, view, entry):
-        if entry:
-            if entry.cancel_sent:
-                view["host_cancel"] = "pending"
-                return
-            entry.cancel_sent = True
+    async def _cancel_run(self, runs, view, entry):
+        if view["run_status"] in TERMINAL:
+            return self._local_view(view) | {"host_cancel": "stopped"}
+        if not view["run_id"]:
+            return self._local_view(view) | {"host_cancel": "pending" if entry else "stopped"}
+        if runs is None:
+            return self._local_view(view) | {"host_cancel": "unconfirmed"}
         try:
-            await runs.cancel(thread_id=view["thread_id"], run_id=view["run_id"])
-            view["host_cancel"] = "requested"
+            view["run_status"] = await self._status(runs, view)
+            if view["run_status"] in TERMINAL:
+                return view | {"host_cancel": "stopped"}
+            if view["run_status"] not in ("pending", "running"):
+                return view | {"host_cancel": "unconfirmed"}
+            if entry and entry.cancelling:
+                return view | {"host_cancel": "pending"}
+            if entry:
+                entry.cancelling = True
+            try:
+                async with asyncio.timeout(2):
+                    await runs.cancel(thread_id=view["thread_id"], run_id=view["run_id"])
+                if entry:
+                    entry.cancel_sent = True
+                return view | {"host_cancel": "requested"}
+            finally:
+                if entry:
+                    entry.cancelling = False
         except Exception:
-            view["host_cancel"] = "unconfirmed"
+            return self._local_view(view) | {"host_cancel": "unconfirmed"}
 
     async def start_study(self, payload, ctx):
         owner, runs = self.session(ctx)
@@ -104,9 +147,17 @@ class Actions:
         ):
             raise ValueError("Invalid study")
         selected = tuple(k for k in PASSAGES if k in selected)
-        study, key = await self.store.call(
-            self.store.reserve, owner, identifier(payload["request_id"]), question, selected
-        )
+        # Know our own ID even if cancellation races the executor's COMMIT.
+        # A duplicate request belongs to the original action and must never be abandoned here.
+        proposed = uuid4().hex
+        try:
+            study, key = await self.store.call(
+                self.store.reserve, proposed, owner, identifier(payload["request_id"]), question, selected
+            )
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await self.store.call(self.store.finish, proposed, "unknown", "incomplete", {"admission_failed"})
+            raise
         if key is None:
             return await self.get_study({"study_id": study}, ctx)
 
@@ -128,6 +179,10 @@ class Actions:
                 raise AgentRunError(429, "Study capacity reached")
             entry = Admission(study, thread, key, runs, Selection(path, selected))
             self.service.active[thread] = entry
+            current = await self.store.call(self.store.read, owner, study)
+            if entry.cancelled or current["capture_status"] != "pending":
+                self.service.remove(entry)
+                return current
             prompt = f"{question}\n\nSynthetic quarterly sample: {path}\nSelected passages: {', '.join(selected)}."
             run = await runs.start(
                 thread_id=thread,
@@ -157,6 +212,8 @@ class Actions:
             if isinstance(error, asyncio.CancelledError):
                 raise
         view = await self.store.call(self.store.read, owner, study)
-        if entry and entry.ack and entry.cancelled:
-            await self._cancel_run(runs, view, entry)
+        if entry and entry.ack and (entry.cancelled or view["capture_status"] == "cancelled"):
+            self.service.remove(entry)
+            if not entry.cancel_sent:
+                return await self._cancel_run(runs, view, entry)
         return view

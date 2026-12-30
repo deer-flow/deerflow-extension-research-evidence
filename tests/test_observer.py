@@ -114,6 +114,16 @@ def test_replay_and_conflict_are_scoped_by_message(bound):
     assert cap.conflicts == {"first"} and "identity_conflict" in cap.reasons
 
 
+@pytest.mark.parametrize("changed", [{"kind": "externalized"}, {"kind": "truncated", "version": "2"}])
+def test_same_text_with_changed_transform_is_a_conflict(bound, changed):
+    req, cap = bound
+    for transform in ({"kind": "truncated"}, changed):
+        msg = result()
+        msg.additional_kwargs["deerflow_tool_transforms"] = [transform]
+        VisibleObserver.observe(req, msg)
+    assert not cap.pending and cap.conflicts == {"first"}
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -134,10 +144,9 @@ def test_instance_change_discards_staging(bound, bad):
 @pytest.mark.parametrize(
     "bad",
     [
-        {"path": "/other"},
-        {"path": PATH + "/../fixture.md"},
+        {"path": None},
         {"start_line": 0},
-        {"end_line": 7},
+        {"start_line": 7, "end_line": 8},
         {"start_column": 2},
         {"end_line": True},
         {"start_line": 3},
@@ -148,6 +157,17 @@ def test_receipt_and_read_scope(bound, bad):
     req.tool_call["args"].update(bad)
     VisibleObserver.observe(req, result())
     assert not cap.pending and cap.reasons == {"scope_mismatch"}
+
+
+@pytest.mark.parametrize("path", ["/other", PATH + "/../fixture.md"])
+def test_unrelated_reads_are_ignored_and_sample_range_stops_at_eof(bound, path):
+    req, cap = bound
+    req.tool_call["args"]["path"] = path
+    VisibleObserver.observe(req, result())
+    assert not cap.pending and not cap.reasons and cap.incarnation is None
+    req.tool_call["args"].update(path=PATH, end_line=100)
+    VisibleObserver.observe(req, result(text="\n".join(LINES[1:])))
+    assert cap.pending["first"].excerpts == (("q1", LINES[1]),) and not cap.reasons
 
 
 def test_matching_name_alone_is_insufficient(bound):

@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 from dataclasses import replace
+from threading import Event
 from unittest.mock import AsyncMock
 
 import pytest
@@ -412,3 +413,231 @@ async def test_expired_active_queue_does_not_reopen_on_stop(host):
     assert final["capture_status"] == "over_budget" and not cap.pending
     await host.stop()
     assert not host.rows("SELECT * FROM fragments")
+
+
+async def test_local_deletion_is_owner_scoped_and_replay_safe(host):
+    view = await host.start()
+    ref = {"study_id": view["study_id"]}
+    with pytest.raises(AgentRunError, match="No completed"):
+        await host.actions.delete_excerpts(ref, host.ctx)
+    await host.bind()
+    VisibleObserver.observe(request_for(host.task), result())
+    await host.stop()
+    assert (await host.finished(view))["covered_count"] == 1
+    other = replace(host.ctx, principal=ExtensionPrincipal("bob"))
+    assert (await host.actions.list_studies({}, other))["items"] == []
+    for action in (host.actions.delete_excerpts, host.actions.cancel_study):
+        with pytest.raises(AgentRunError) as exc:
+            await action(ref, other)
+        assert exc.value.status_code == 404
+    assert host.rows("SELECT COUNT(*) FROM fragments") == [(1,)]
+    local = replace(host.ctx, agent_runs=None)
+    host.runs.get.reset_mock()
+    for _ in range(2):
+        erased = await host.actions.delete_excerpts(ref, local)
+        assert erased["capture_status"] == "deleted" and erased["covered_count"] == 0
+        assert erased["thread_id"] is None and erased["run_id"] is None
+    host.runs.get.assert_not_awaited()
+    host.runs.cancel.assert_not_awaited()
+    assert not host.rows("SELECT * FROM observations") and not host.rows("SELECT * FROM fragments")
+    assert (await host.start())["capture_status"] == "deleted"
+    host.runs.start.assert_awaited_once()
+
+
+async def test_recent_studies_are_paged_and_exclude_expired_rows(host, monkeypatch):
+    monkeypatch.setattr("deerflow_extension_research_evidence.store.PAGE_SIZE", 1)
+    host.runs.create_thread.side_effect = TimeoutError
+    first = await host.start()
+    second = await host.actions.start_study(PAYLOAD | {"request_id": "second"}, host.ctx)
+    page = await host.actions.list_studies({}, host.ctx)
+    assert page["has_more"] and page["items"] == [{k: second[k] for k in ("study_id", "capture_status", "expires_at")}]
+    older = await host.actions.list_studies({"before": second["study_id"]}, host.ctx)
+    assert not older["has_more"] and older["items"][0]["study_id"] == first["study_id"]
+    with sqlite3.connect(host.service.store.directory / "studies.sqlite3") as db:
+        db.execute("UPDATE studies SET expires=0")
+    assert not (await host.actions.list_studies({}, host.ctx))["items"]
+    with pytest.raises(AgentRunError):
+        await host.actions.cancel_study({"study_id": first["study_id"]}, host.ctx)
+
+
+@pytest.mark.parametrize("failure", ["get", "cancel"])
+async def test_cancel_retries_only_while_host_is_active(host, failure):
+    view = await host.start()
+    ref = {"study_id": view["study_id"]}
+    cap = await host.bind()
+    VisibleObserver.observe(request_for(host.task), result())
+    getattr(host.runs, failure).side_effect = AgentRunError(503, "temporarily unavailable")
+    failed = await host.actions.cancel_study(ref, host.ctx)
+    assert failed["host_cancel"] == "unconfirmed" and failed["capture_status"] == "cancelled"
+    assert not cap.pending and not host.rows("SELECT * FROM fragments")
+    getattr(host.runs, failure).side_effect = None
+    assert (await host.actions.get_study(ref, host.ctx))["host_cancel"] == "unconfirmed"
+    assert (await host.actions.cancel_study(ref, host.ctx))["host_cancel"] == "requested"
+    host.runs.get.return_value = replace(RUN, status="interrupted")
+    assert (await host.actions.cancel_study(ref, host.ctx))["host_cancel"] == "stopped"
+    assert host.runs.cancel.await_count == (2 if failure == "cancel" else 1)
+
+
+@pytest.mark.parametrize("phase", ["reserve", "prepare"])
+async def test_caller_cancelled_during_executor_write_releases_capacity(host, monkeypatch, phase):
+    store = host.service.store
+    monkeypatch.setattr("deerflow_extension_research_evidence.store.MAX_ACTIVE", 1)
+    original = getattr(store, phase)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), Event()
+
+    def blocked(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(store, phase, blocked)
+    pending = asyncio.create_task(host.start())
+    await asyncio.wait_for(entered.wait(), 2)
+    pending.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert host.rows("SELECT capture_status FROM studies") == [("incomplete",)]
+    assert not host.service.active
+    host.runs.start.assert_not_awaited()
+    await host.actions.start_study(PAYLOAD | {"request_id": "another"}, host.ctx)
+    host.runs.start.assert_awaited_once()
+
+
+async def test_reap_recovers_failed_cleanup_and_preserves_active_study(host, monkeypatch):
+    store = host.service.store
+    live = await host.start()
+    host.runs.create_thread.side_effect = TimeoutError
+    with monkeypatch.context() as m:
+
+        def failed_write(*args):
+            raise sqlite3.OperationalError
+
+        m.setattr(store, "finish", failed_write)
+        orphan = await host.actions.start_study(PAYLOAD | {"request_id": "lost"}, host.ctx)
+    assert orphan["capture_status"] == "pending"
+    with sqlite3.connect(store.directory / "studies.sqlite3") as db:
+        db.execute("UPDATE studies SET expires=expires-600")
+    await store.call(store.reap, {live["study_id"]}, 300)
+    assert host.rows("SELECT id FROM studies WHERE capture_status='pending'") == [(live["study_id"],)]
+    assert host.rows("SELECT study,reason FROM gaps") == [(orphan["study_id"], "admission_unknown")]
+
+
+@pytest.mark.parametrize("phase", ["prepare", "start"])
+async def test_persisted_cancel_seen_before_dispatch_and_after_ack(host, monkeypatch, phase):
+    store = host.service.store
+    prepare = store.prepare
+
+    def cancel_before_dispatch(study, *args):
+        prepared = prepare(study, *args)
+        store.cancel("alice", study)
+        return prepared
+
+    async def cancel_before_ack(**kwargs):
+        [(study,)] = host.rows("SELECT id FROM studies")
+        await store.call(store.cancel, "alice", study)
+        return RUN
+
+    if phase == "prepare":
+        monkeypatch.setattr(store, "prepare", cancel_before_dispatch)
+    else:
+        host.runs.start.side_effect = cancel_before_ack
+    assert (await host.start())["capture_status"] == "cancelled"
+    assert not host.service.active
+    if phase == "prepare":
+        host.runs.start.assert_not_awaited()
+    else:
+        host.runs.cancel.assert_awaited_once_with(thread_id="thread", run_id="run")
+
+
+@pytest.mark.parametrize("read", ["get", "get_state"])
+@pytest.mark.parametrize("error", [TimeoutError(), AgentRunError(503, "unavailable")])
+async def test_transient_host_reads_recover_without_early_write(host, read, error):
+    view = await host.start()
+    cap = await host.bind()
+    VisibleObserver.observe(request_for(host.task), result())
+    failed = asyncio.Event()
+    method = getattr(host.runs, read)
+
+    async def transient(**kwargs):
+        method.side_effect = None
+        failed.set()
+        raise error
+
+    method.side_effect = transient
+    await host.stop()
+    await asyncio.wait_for(failed.wait(), 2)
+    assert cap.pending and not host.rows("SELECT * FROM fragments")
+    host.service.active["thread"].next_check = 0
+    host.service.wake.set()
+    assert (await host.finished(view))["capture_status"] == "complete"
+    assert not host.rows("SELECT * FROM gaps")
+
+
+async def test_stop_propagates_caller_cancellation_and_releases_store(host):
+    closing = asyncio.Event()
+    worker = host.service.worker
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+
+    async def slow_worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closing.set()
+            await asyncio.Event().wait()
+
+    host.service.worker = asyncio.create_task(slow_worker())
+    shutdown = asyncio.create_task(host.service.stop())
+    await asyncio.wait_for(closing.wait(), 2)
+    shutdown.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutdown
+    assert host.service.store.lock.closed
+
+
+async def test_owner_cancel_during_import_prevents_dispatch(host):
+    started, proceed = asyncio.Event(), asyncio.Event()
+
+    async def importing(**kwargs):
+        started.set()
+        await proceed.wait()
+        return host.runs.import_artifact.return_value
+
+    host.runs.import_artifact.side_effect = importing
+    pending = asyncio.create_task(host.start())
+    await asyncio.wait_for(started.wait(), 2)
+    [item] = (await host.actions.list_studies({}, host.ctx))["items"]
+    ref = {"study_id": item["study_id"]}
+    cancelled = await host.actions.cancel_study(ref, host.ctx)
+    assert cancelled["capture_status"] == "cancelled" and cancelled["host_cancel"] == "stopped"
+    proceed.set()
+    assert (await pending)["capture_status"] == "cancelled"
+    host.runs.start.assert_not_awaited()
+    host.runs.cancel.assert_not_awaited()
+    assert not host.service.active
+
+
+async def test_cancelled_retry_does_not_abandon_original_reservation(host, monkeypatch):
+    view = await host.start()
+    store = host.service.store
+    reserve = store.reserve
+    loop = asyncio.get_running_loop()
+    entered, proceed = asyncio.Event(), Event()
+
+    def duplicate(*args):
+        reserved = reserve(*args)
+        loop.call_soon_threadsafe(entered.set)
+        assert proceed.wait(5)
+        return reserved
+
+    monkeypatch.setattr(store, "reserve", duplicate)
+    pending = asyncio.create_task(host.start())
+    await asyncio.wait_for(entered.wait(), 2)
+    pending.cancel()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert host.rows("SELECT id, capture_status FROM studies") == [(view["study_id"], "pending")]
+    host.runs.start.assert_awaited_once()

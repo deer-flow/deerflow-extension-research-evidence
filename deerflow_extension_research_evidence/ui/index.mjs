@@ -32,6 +32,12 @@ function mount(root, context) {
       "Use the public sample only. Shared chats can include omitted text. Do not enter private information.",
       "仅使用公开样例。分享会话可能包含被裁掉的文字，请勿输入私有信息。",
     )}</p></header>
+    <div id="history" hidden>
+      <label for="recent">${t("Recent studies", "最近的研究")}</label>
+      <select id="recent"></select>
+      <button id="older" hidden>${t("Older studies", "更早的研究")}</button>
+      <button id="latest" hidden>${t("Reload recent studies", "重新加载最近的研究")}</button>
+    </div>
     <form>
       <fieldset><legend>${t("Quarterly data · Passages to retain", "季度数据 · 选择允许保留的片段")}</legend>
         <label><input type="checkbox" name="passage" value="q1"> ${t("Q1 request count", "第一季度请求数")}</label>
@@ -55,6 +61,12 @@ function mount(root, context) {
       <small>${t("Passage capture only. Claims are unverified.", "仅记录可见片段，尚未核验报告主张。")}</small>
       <button id="open" hidden>${t("Open conversation", "查看会话")}</button>
       <button id="cancel" hidden>${t("Cancel research", "取消研究")}</button>
+      <button id="delete" hidden>${t("Delete excerpts", "删除片段")}</button>
+      <div id="confirm" hidden>
+        <p>${t("Permanently delete this study’s excerpts? The conversation and uploads will remain.", "永久删除本次研究的证据片段？会话和上传文件将保留。")}</p>
+        <button id="erase">${t("Confirm deletion", "确认删除")}</button>
+        <button id="keep">${t("Keep excerpts", "保留片段")}</button>
+      </div>
       <button id="refresh" hidden>${t("Refresh status", "刷新状态")}</button>
     </aside>
     <p role="alert"></p>`;
@@ -66,6 +78,7 @@ function mount(root, context) {
     timer,
     busy = false,
     disposed = false,
+    listRevision = 0,
     revision = 0;
   const live = () => !disposed && !context.signal.aborted;
   const selected = () => new FormData(form).getAll("passage");
@@ -101,6 +114,7 @@ function mount(root, context) {
     partial: t("Partial", "部分采集"),
     failed: t("Failed", "采集失败"),
     cancelled: t("Capture cancelled", "采集已取消"),
+    deleted: t("Excerpts deleted", "片段已删除"),
     incomplete: t("Incomplete", "采集不完整"),
     over_budget: t("Limit reached", "超出限额"),
     no_match: t("No match", "未匹配"),
@@ -115,6 +129,82 @@ function mount(root, context) {
     requested: t("Host cancellation requested", "已向宿主请求取消"),
     stopped: t("Run stopped", "运行已停止"),
   };
+  const recent = get("#recent");
+  const expiry = (item) =>
+    new Date(item.expires_at * 1000).toLocaleString(context.locale);
+  async function loadRecent(before) {
+    const current = ++listRevision;
+    try {
+      const { items, has_more } = await context.callBackend(
+        "list_studies",
+        before ? { before } : {},
+      );
+      if (!live() || current !== listRevision) return;
+      get("#history").hidden = !items.length && !before;
+      recent.replaceChildren(new Option(t("Choose a study", "选择研究"), ""));
+      for (const item of items) {
+        const status = labels[item.capture_status] || item.capture_status;
+        recent.add(
+          new Option(
+            `${item.study_id.slice(0, 8)} · ${status} · ${t("Expires", "到期")} ${expiry(item)}`,
+            item.study_id,
+          ),
+        );
+      }
+      if (items.some((item) => item.study_id === study?.study_id))
+        recent.value = study.study_id;
+      get("#older").hidden = !has_more;
+      get("#older").onclick = () => loadRecent(items.at(-1).study_id);
+      get("#latest").hidden = !before;
+      recent.onchange = () => {
+        const item = items.find((value) => value.study_id === recent.value);
+        if (!item) return;
+        // Local owner controls remain usable if the host thread has disappeared.
+        show(item);
+        refresh();
+      };
+    } catch {
+      if (!live() || current !== listRevision) return;
+      get("#history").hidden = get("#latest").hidden = false;
+    }
+  }
+  function show(data) {
+    study = data;
+    const status = labels[data.capture_status] || data.capture_status;
+    const running = data.capture_status === "pending";
+    const retry =
+      data.capture_status === "cancelled" && data.host_cancel !== "stopped";
+    get("aside").hidden = false;
+    get("output").textContent =
+      data.selected_count == null
+        ? status
+        : `${data.covered_count} / ${data.selected_count} · ${status}`;
+    get("#expiry").textContent =
+      t("Study expires ", "研究记录到期时间 ") + expiry(data);
+    get("#reason").textContent = [
+      ...(data.reason_codes || []).filter(
+        (code) => code !== data.capture_status,
+      ),
+      data.host_cancel === "pending"
+        ? t("Waiting for host", "等待宿主回执")
+        : data.host_cancel,
+    ]
+      .filter(Boolean)
+      .map((code) => labels[code] || code)
+      .join(" · ");
+    get("#open").hidden = !data.thread_id || !context.openConversation;
+    get("#cancel").hidden = !running && !retry;
+    get("#cancel").textContent = retry
+      ? t("Retry stopping run", "重试停止运行")
+      : t("Cancel research", "取消研究");
+    get("#delete").hidden = !["complete", "partial"].includes(
+      data.capture_status,
+    );
+    get("#confirm").hidden = true;
+    get("#refresh").hidden = !retry;
+    busy = running;
+    update();
+  }
   async function action(name, body) {
     const current = ++revision;
     clearTimeout(timer);
@@ -122,29 +212,11 @@ function mount(root, context) {
     try {
       const data = await context.callBackend(name, body);
       if (!live() || current !== revision) return;
-      study = data;
-      const running = data.capture_status === "pending";
-      get("aside").hidden = false;
-      get("output").textContent =
-        `${data.covered_count} / ${data.selected_count} · ${labels[data.capture_status] || data.capture_status}`;
-      get("#expiry").textContent =
-        t("Study expires ", "研究记录到期时间 ") +
-        new Date(data.expires_at * 1000).toLocaleString(context.locale);
-      get("#reason").textContent = [
-        ...data.reason_codes.filter((code) => code !== data.capture_status),
-        data.host_cancel,
-      ]
-        .filter(Boolean)
-        .map((code) => labels[code] || code)
-        .join(" · ");
-      get("#open").hidden = !data.thread_id || !context.openConversation;
-      get("#cancel").hidden = !running;
-      get("#refresh").hidden = true;
-      if (running) timer = setTimeout(refresh, 1200);
-      else {
-        busy = false;
-        update();
-      }
+      const changed = study?.capture_status !== data.capture_status;
+      show(data);
+      if (data.capture_status === "pending" || data.host_cancel === "requested")
+        timer = setTimeout(refresh, 1200);
+      if (changed || name !== "get_study") loadRecent();
       if (name === "start_study") {
         request = undefined;
         form.elements.opt.checked = false;
@@ -152,9 +224,25 @@ function mount(root, context) {
       }
     } catch {
       if (!live() || current !== revision) return;
-      if (name === "start_study") busy = false;
-      failed();
+      if (name === "start_study") {
+        busy = false;
+        loadRecent();
+      }
+      if (name === "get_study" && study) {
+        get("#refresh").hidden = false;
+        get("#open").hidden = true;
+        get("[role=alert]").textContent = t(
+          "Conversation details are unavailable. You can still manage your local capture.",
+          "暂时无法获取会话详情。仍可管理本次研究的本地采集记录。",
+        );
+      } else failed();
       update();
+    } finally {
+      if (live() && current === revision) {
+        recent.disabled = false;
+        get("#cancel").disabled = false;
+        get("#erase").disabled = false;
+      }
     }
   }
   function refresh() {
@@ -168,6 +256,7 @@ function mount(root, context) {
     event.preventDefault();
     if (get("button[type=submit]").disabled) return;
     busy = true;
+    recent.disabled = true;
     study = undefined;
     get("aside").hidden = true;
     update();
@@ -183,8 +272,25 @@ function mount(root, context) {
     });
   };
   get("#refresh").onclick = refresh;
-  get("#cancel").onclick = () =>
+  get("#cancel").onclick = () => {
+    get("#cancel").disabled = true;
     action("cancel_study", { study_id: study.study_id });
+  };
+  get("#delete").onclick = () => {
+    get("#delete").hidden = true;
+    get("#confirm").hidden = false;
+    get("#keep").focus();
+  };
+  get("#keep").onclick = () => {
+    get("#confirm").hidden = true;
+    get("#delete").hidden = false;
+  };
+  get("#erase").onclick = () => {
+    get("#erase").disabled = true;
+    action("delete_excerpts", { study_id: study.study_id });
+  };
+  get("#latest").onclick = () => loadRecent();
+  loadRecent();
   get("#open").onclick = async () => {
     try {
       await context.openConversation(study.thread_id);

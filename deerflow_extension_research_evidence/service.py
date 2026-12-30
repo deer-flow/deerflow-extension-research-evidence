@@ -34,6 +34,7 @@ class Admission:
     capture: Capture | None = None
     stopped: TaskInfo | None = None
     cancelled: bool = False
+    cancelling: bool = False
     cancel_sent: bool = False
     rejected: dict[str, str] = field(default_factory=dict)
     next_check: float = 0
@@ -65,13 +66,19 @@ class ResearchService:
             return
         self.ready = False
         self.worker.cancel()
-        with suppress(asyncio.CancelledError):
-            await self.worker
-        for entry in self.active.values():
-            entry.discard()
-        self.active.clear()
-        await self.store.call(self.store.close)
-        self.store.writer.shutdown(wait=False)
+        try:
+            # Collect the worker's cancellation without swallowing the caller's.
+            (outcome,) = await asyncio.gather(self.worker, return_exceptions=True)
+            if isinstance(outcome, Exception):
+                raise outcome
+        finally:
+            for entry in self.active.values():
+                entry.discard()
+            self.active.clear()
+            try:
+                await self.store.call(self.store.close)
+            finally:
+                self.store.writer.shutdown(wait=False)
 
     def contribute_middlewares(self, app_store, ctx):
         return [MiddlewarePlacement(VisibleObserver(), Placement.TOOL_VISIBLE, scope=AgentScope.LEAD)]
@@ -122,6 +129,7 @@ class ResearchService:
             return
         entry.capture.seal()
         entry.stopped = info
+        entry.next_check = 0
         self.wake.set()
 
     async def _finish(self, entry, run_status, status, reasons, capture=None):
@@ -132,6 +140,20 @@ class ResearchService:
         entry.discard()
         if self.active.get(entry.thread) is entry:
             self.active.pop(entry.thread)
+
+    @staticmethod
+    async def _read_host(entry, read, **scope):
+        # Only read failures are retryable. Never retry a write of candidate text.
+        try:
+            async with asyncio.timeout(2):
+                return await read(**scope)
+        except AgentRunError as error:
+            if error.status_code not in (408, 429) and error.status_code < 500:
+                raise
+        except TimeoutError:
+            pass
+        entry.next_check = time.monotonic() + 2
+        return None
 
     async def reconcile(self, entry):
         now = time.monotonic()
@@ -149,11 +171,12 @@ class ResearchService:
         if cap and cap.info.run_id != entry.ack:
             await self._finish(entry, "unknown", "conflict", {"identity_conflict"})
             return
-        if not entry.stopped and now < entry.next_check:
+        if now < entry.next_check:
             return
         entry.next_check = now + 2
-        async with asyncio.timeout(2):
-            run = await entry.runs.get(thread_id=entry.thread, run_id=entry.ack)
+        run = await self._read_host(entry, entry.runs.get, thread_id=entry.thread, run_id=entry.ack)
+        if run is None:
+            return
         if run.run_id != entry.ack or run.thread_id != entry.thread:
             await self._finish(entry, "unknown", "conflict", {"identity_conflict"})
             return
@@ -180,8 +203,9 @@ class ResearchService:
         else:
             # A successful stop can still have pending nodes. A mutable thread
             # checkpoint can veto retention, never prove report finality.
-            async with asyncio.timeout(2):
-                state = await entry.runs.get_state(thread_id=entry.thread)
+            state = await self._read_host(entry, entry.runs.get_state, thread_id=entry.thread)
+            if state is None:
+                return
             if state.get("next") or state.get("interrupts"):
                 await self._finish(entry, run.status, "paused", reasons | {"pending_checkpoint"})
             elif state.get("next") != [] or not state.get("checkpoint_id"):
@@ -195,8 +219,6 @@ class ResearchService:
             return
         except AgentRunError:
             reason = "authority_lost"
-        except TimeoutError:
-            reason = "status_timeout"
         except Exception:
             reason = "store_error"
         # Do not retry writes containing excerpts after an uncertain failure.
@@ -214,4 +236,6 @@ class ResearchService:
             if time.monotonic() >= next_cleanup:
                 with suppress(Exception):
                     await self.store.call(self.store.expire)
+                    live = {entry.study for entry in self.active.values()}
+                    await self.store.call(self.store.reap, live, LIFETIME)
                 next_cleanup = time.monotonic() + 60

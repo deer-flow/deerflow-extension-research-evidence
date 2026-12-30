@@ -50,10 +50,11 @@ class Selection:
         if (
             type(start) is int
             and type(end) is int
-            and 1 <= start <= end <= len(LINES)
+            and 1 <= start <= len(LINES)
+            and start <= end
             and (column is None or type(column) is int and column == 1)
         ):
-            return start, end
+            return start, min(end, len(LINES))
         return None
 
     def excerpts(self, blocks, window, shortened):

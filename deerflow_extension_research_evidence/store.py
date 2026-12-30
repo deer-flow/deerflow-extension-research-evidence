@@ -17,6 +17,7 @@ from .selection import FIXTURE, PASSAGES, SOURCE_DIGEST
 
 MAX_ACTIVE = 16
 RETENTION = 24 * 3600
+PAGE_SIZE = 20
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS studies (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS observations (
     message TEXT NOT NULL, digest TEXT, transforms TEXT NOT NULL, status TEXT NOT NULL,
     PRIMARY KEY(study, message)
 );
+CREATE INDEX IF NOT EXISTS study_owner ON studies(owner);
 CREATE TABLE IF NOT EXISTS fragments (
     study TEXT, message TEXT, ordinal INTEGER NOT NULL, selector TEXT NOT NULL,
     excerpt TEXT NOT NULL, digest TEXT NOT NULL,
@@ -103,7 +105,17 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM studies WHERE expires<=?", (time.time(),))
 
-    def reserve(self, owner, request, question, selected):
+    def reap(self, active, lifetime):
+        """Recover stale reservations even if the action's cleanup write failed."""
+        cutoff = time.time() + RETENTION - lifetime
+        stale = self.db.execute(
+            "SELECT id FROM studies WHERE capture_status='pending' AND expires<=?", (cutoff,)
+        ).fetchall()
+        for (study,) in stale:
+            if study not in active:
+                self.finish(study, "unknown", "incomplete", {"admission_unknown"})
+
+    def reserve(self, study, owner, request, question, selected):
         payload = json.dumps([FIXTURE, question, selected], ensure_ascii=False).encode()
         fingerprint = hmac.new(self.secret, payload, "sha256").hexdigest()
         with self.db:
@@ -116,7 +128,7 @@ class Store:
             active = self.db.execute("SELECT count(*) FROM studies WHERE capture_status='pending'").fetchone()[0]
             if active >= MAX_ACTIVE:
                 raise AgentRunError(429, "Study capacity reached")
-            study, key = uuid4().hex, uuid4().hex
+            key = uuid4().hex
             self.db.execute(
                 """INSERT INTO studies
                 (id,owner,request,fingerprint,execution_key,fixture,source_digest,selected,expires)
@@ -154,8 +166,9 @@ class Store:
                     """UPDATE studies SET run=?, task=COALESCE(task, ?),
                 acknowledged=MAX(acknowledged, ?)
                 WHERE id=? AND thread=? AND (run IS NULL OR run=?)
+                AND (capture_status='pending' OR (cancelled=1 AND ? IS NULL))
                 AND (task IS NULL OR ? IS NULL OR task=?)""",
-                    (run, task, int(task is None), study, thread, run, task, task),
+                    (run, task, int(task is None), study, thread, run, task, task, task),
                 ).rowcount
                 == 1
             )
@@ -181,17 +194,40 @@ class Store:
             "verification_status": "unverified",
         }
 
-    def cancel(self, owner, study):
+    def recent(self, owner, before):
+        # Keep host identifiers, passages and coverage behind the run access check.
+        rows = self.db.execute(
+            """SELECT id AS study_id,capture_status,expires AS expires_at FROM studies
+            WHERE owner=? AND expires>? AND
+            (? IS NULL OR rowid < (SELECT rowid FROM studies WHERE owner=? AND id=?))
+            ORDER BY rowid DESC LIMIT ?""",
+            (owner, time.time(), before, owner, before, PAGE_SIZE + 1),
+        ).fetchall()
+        return {"items": [dict(row) for row in rows[:PAGE_SIZE]], "has_more": len(rows) > PAGE_SIZE}
+
+    def _clear(self, owner, study, *, delete_only=False):
+        """Erase excerpts and seal against late writers in one owner-scoped transaction."""
         with self.db:
-            result = self.db.execute(
-                """UPDATE studies SET cancelled=1,capture_status='cancelled'
-                WHERE id=? AND owner=? AND expires>?""",
-                (study, owner, time.time()),
+            view = self.read(owner, study)
+            if view["capture_status"] == "deleted":
+                return view
+            if delete_only and view["capture_status"] not in ("complete", "partial"):
+                raise AgentRunError(409, "No completed capture to delete")
+            status = "deleted" if delete_only else "cancelled"
+            self.db.execute(
+                "UPDATE studies SET cancelled=?,capture_status=? WHERE id=? AND owner=?",
+                (int(not delete_only), status, study, owner),
             )
-            if not result.rowcount:
-                raise unavailable()
             self.db.execute("DELETE FROM observations WHERE study=?", (study,))
-            self.db.execute("INSERT OR IGNORE INTO gaps VALUES (?, 'cancelled')", (study,))
+            self.db.execute("DELETE FROM gaps WHERE study=?", (study,))
+            self.db.execute("INSERT INTO gaps VALUES (?, ?)", (study, status))
+            return self.read(owner, study)
+
+    def cancel(self, owner, study):
+        return self._clear(owner, study)
+
+    def delete_excerpts(self, owner, study):
+        return self._clear(owner, study, delete_only=True)
 
     def finish(self, study, run_status, status, reasons, capture=None):
         """Seal once. Only a reauthorized, stopped admission may supply a batch."""

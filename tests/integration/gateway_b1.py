@@ -12,6 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from deerflow.config.app_config import get_app_config
+from deerflow_extension_api import AgentRunError
 from gateway import CONTEXT, OWNER, PROMPT, READER, ScriptedModel, call, login
 from langchain_core.messages import AIMessage
 
@@ -30,11 +31,12 @@ def rows(query, *args):
 
 class Reader(ScriptedModel):
     calls: int = 0
+    owner: str
 
     def _generate(self, messages, *args, **kwargs):
         if self.calls == 0:
             # The real admission receipt, determined independently of the observer.
-            [(path,)] = rows("SELECT path FROM studies WHERE capture_status='pending'")
+            [(path,)] = rows("SELECT path FROM studies WHERE capture_status='pending' AND owner=?", self.owner)
             assert path in str(messages[-1].content)
             self.responses = [
                 call("read_file", path=path, start_line=1, end_line=6),
@@ -73,7 +75,7 @@ def exercise(client, forced):
     [plugin] = [
         p for p in client.get("/api/plugins").raise_for_status().json() if p["namespace"] == "research-evidence"
     ]
-    assert plugin["model_tools"] == [] and len(plugin["backend_actions"]) == 3
+    assert plugin["model_tools"] == [] and len(plugin["backend_actions"]) == 5
     assert "start_study" in client.get(plugin["entry"]).raise_for_status().text
     assert client.get("/api/b0/head/unknown").status_code == 404
     for override in (dict(opt_in=False), dict(selected=[]), dict(owner_id=owner), dict(thread_id="bad")):
@@ -91,7 +93,7 @@ def exercise(client, forced):
         assert not rows("SELECT * FROM fragments")
         return run
 
-    model = Reader(responses=[])
+    model = Reader(responses=[], owner=owner)
     with patch(MODEL, return_value=model), patch.object(_BoundAgentRuns, "start", delayed if forced else start):
         accepted = action(client, "start_study", payload)
         ref = {"study_id": accepted["study_id"]}
@@ -124,7 +126,8 @@ def exercise(client, forced):
     if forced:
         return
     login(client, READER, register=True)
-    for name in ("get_study", "cancel_study"):
+    assert not action(client, "list_studies", {})["items"]
+    for name in ("get_study", "cancel_study", "delete_excerpts"):
         assert client.post(ACTIONS + name, json=ref).status_code == 404
     login(client, OWNER)
     # One ordinary short reply and one tool-using follow-up. No new studies.
@@ -167,11 +170,28 @@ def exercise(client, forced):
                 await asyncio.Event().wait()
             return await super()._agenerate(*args, **kwargs)
 
-    with patch(MODEL, return_value=WaitingReader(responses=[])):
-        active = action(client, "start_study", payload | {"request_id": uuid4().hex})
+    with patch(MODEL, return_value=WaitingReader(responses=[], owner=owner)):
+        simultaneous = payload | {"request_id": uuid4().hex}
+        active = action(client, "start_study", simultaneous)
         assert started.wait(15)
         other = {"study_id": active["study_id"]}
-        assert action(client, "cancel_study", other)["capture_status"] == "cancelled"
+        # While the first lead is still running, a second user reuses the request ID.
+        reader = login(client, READER)
+        with patch(MODEL, return_value=Reader(responses=[], owner=reader)):
+            second = action(client, "start_study", simultaneous | {"selected": ["q2"]})
+            second_ref = {"study_id": second["study_id"]}
+            assert second_ref != other and second["thread_id"] != active["thread_id"]
+            assert wait_for(client, second_ref)["covered_count"] == 1
+        assert rows("SELECT excerpt FROM fragments WHERE study=?", second["study_id"]) == [(LINES[3],)]
+        assert [s["study_id"] for s in action(client, "list_studies", {})["items"]] == [second["study_id"]]
+        assert client.post(ACTIONS + "cancel_study", json=other).status_code == 404
+        assert action(client, "delete_excerpts", second_ref)["capture_status"] == "deleted"
+        login(client, OWNER)
+        assert action(client, "get_study", other)["run_status"] == "running"
+        with patch.object(_BoundAgentRuns, "cancel", side_effect=AgentRunError(503, "unavailable")):
+            cancelled = action(client, "cancel_study", other)
+            assert cancelled["capture_status"] == "cancelled" and cancelled["host_cancel"] == "unconfirmed"
+        assert action(client, "cancel_study", other)["host_cancel"] == "requested"
         stopped = wait_for(client, other, interrupted=True)
         assert stopped["covered_count"] == 0
     assert rows("SELECT excerpt FROM fragments ORDER BY ordinal") == expected
@@ -197,6 +217,18 @@ def restart(client):
     client.post("/api/threads", json={"thread_id": thread}).raise_for_status()
     assert client.post(ACTIONS + "get_study", json=ref).status_code == 404
     assert len(rows("SELECT * FROM fragments")) == 2
+    recent = action(client, "list_studies", {})["items"]
+    [saved] = [item for item in recent if item["study_id"] == ref["study_id"]]
+    assert set(saved) == {"study_id", "capture_status", "expires_at"}
+    assert saved["capture_status"] == "complete"
+    login(client, READER)
+    assert client.post(ACTIONS + "delete_excerpts", json=ref).status_code == 404
+    login(client, OWNER)
+    deleted = action(client, "delete_excerpts", ref)
+    assert deleted["capture_status"] == "deleted" and deleted["covered_count"] == 0
+    assert not rows("SELECT * FROM fragments") and not rows("SELECT * FROM observations")
+    assert LINES[1].encode() not in DB.read_bytes() and LINES[3].encode() not in DB.read_bytes()
+    assert client.get("/api/threads/" + thread).is_success
 
 
 if __name__ == "__main__":
