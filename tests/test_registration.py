@@ -39,5 +39,17 @@ def test_operator_enable_registers_only_session_actions(tmp_path):
         "list_studies",
         "delete_excerpts",
     }
-    assert set(plugin.frontend.files) == {"index.mjs", "study.css"}
+    assert set(plugin.frontend.files) == {"index.mjs", "study.css", "uploads.mjs"}
     assert not list(tmp_path.iterdir())
+
+
+def test_controlled_uploads_are_separately_enabled(tmp_path):
+    spec = loader.ExtensionSpec(
+        use=ENTRY, required=True, config={"enabled": True, "controlled_uploads": True, "storage_dir": str(tmp_path)}
+    )
+    loaded, diagnostics = loader.load_extensions([spec])
+    assert not diagnostics
+    [(_, plugin)] = loaded.plugins
+    assert not plugin.tools and not loaded.routers
+    assert {"begin_upload", "append_upload_chunk", "seal_upload", "discard_upload"} <= {a.name for a in plugin.backend}
+    assert plugin.frontend.public_fields == ("controlled_uploads",)

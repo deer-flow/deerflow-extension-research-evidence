@@ -7,6 +7,7 @@ from deerflow_extension_api import (
     BackendAction,
     BrowserAssets,
     PluginContribution,
+    SettingsField,
     extension,
 )
 
@@ -22,18 +23,22 @@ def install(registry, config):
     from .actions import Actions
     from .service import ResearchService
 
-    service = ResearchService(directory)
+    uploads = config.get("controlled_uploads") is True
+    service = ResearchService(directory, controlled_uploads=uploads)
+    names = ("start_study", "get_study", "cancel_study", "list_studies", "delete_excerpts")
+    if uploads:
+        names += ("begin_upload", "append_upload_chunk", "seal_upload", "discard_upload")
     actions = Actions(service)
     plugin = PluginContribution(
         namespace="research-evidence",
         title="研究证据 / Research evidence",
-        description="Capture selected passages from a synthetic sample for one run.",
+        description="Capture selected passages from public synthetic material for one run.",
         enabled=True,
-        frontend=BrowserAssets("research-evidence.v1", Path(__file__).parent / "ui"),
-        backend=tuple(
-            BackendAction(name, getattr(actions, name))
-            for name in ("start_study", "get_study", "cancel_study", "list_studies", "delete_excerpts")
+        fields=(SettingsField("controlled_uploads", "合成材料上传 / Synthetic uploads", "boolean", uploads),),
+        frontend=BrowserAssets(
+            "research-evidence.v1", Path(__file__).parent / "ui", public_fields=("controlled_uploads",)
         ),
+        backend=tuple(BackendAction(name, getattr(actions, name)) for name in names),
     )
     if registry.plugin(plugin) is not True:
         raise RuntimeError("Research evidence requires session-bound plugin actions")

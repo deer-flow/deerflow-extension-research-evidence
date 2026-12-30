@@ -1,3 +1,5 @@
+import { uploads } from "./uploads.mjs";
+
 const surface = {
   id: "study",
   slot: "page",
@@ -18,6 +20,7 @@ export default {
 };
 
 function mount(root, context) {
+  const allowUploads = context.settings?.controlled_uploads === true;
   const zh = context.locale.startsWith("zh");
   const t = (en, cn) => (zh ? cn : en);
   const css = document.createElement("link");
@@ -26,11 +29,11 @@ function mount(root, context) {
   const panel = document.createElement("section");
   // All markup is local. Render actions and user values only through DOM properties.
   panel.innerHTML = `
-    <header><span>B1 · ${t("Synthetic sample", "合成样例")}</span>
+    <header><span>${allowUploads ? "B2" : "B1"} · ${t("Synthetic sample", "合成样例")}</span>
     <h1>${t("Research evidence", "研究证据")}</h1>
     <p>${t(
-      "Use the public sample only. Shared chats can include omitted text. Do not enter private information.",
-      "仅使用公开样例。分享会话可能包含被裁掉的文字，请勿输入私有信息。",
+      "Use only public synthetic material. Shared chats can include omitted text. Do not enter private information.",
+      "仅使用可公开的合成材料。分享会话可能包含被裁掉的文字，请勿输入私有信息。",
     )}</p></header>
     <div id="history" hidden>
       <label for="recent">${t("Recent studies", "最近的研究")}</label>
@@ -39,7 +42,18 @@ function mount(root, context) {
       <button id="latest" hidden>${t("Reload recent studies", "重新加载最近的研究")}</button>
     </div>
     <form>
-      <fieldset><legend>${t("Quarterly data · Passages to retain", "季度数据 · 选择允许保留的片段")}</legend>
+      <label id="upload-choice" hidden><input type="checkbox" id="use-files"> ${t("Upload for this study", "本次上传")}</label>
+      <fieldset id="upload" hidden>
+        <legend>${t("Choose public synthetic files", "选择公开合成材料")}</legend>
+        <p>${t("Select up to four UTF-8 .txt or .md files, 2 MiB each. The thread receives each entire file. Your selection limits the excerpts saved by the extension.", "最多 4 份 UTF-8 文本或 Markdown，每份不超过 2 MiB。研究线程会收到整份文件，选区仅限制扩展保存的摘录。")}</p>
+        <small>${t("Chat uploads cannot be revalidated. Choose a local copy for a new study.", "普通聊天上传无法重验，请选择本地副本开展新研究。")}</small>
+        <input id="files" type="file" accept=".md,.txt" multiple aria-label="${t("Files", "文件")}">
+        <div id="slots"></div>
+        <small>${t("Select at least one target per file. Up to 64 passages including headers, 2 KiB each, 64 KiB total.", "每份至少选择一项。含表头在内最多 64 个片段，每段 2 KiB，总计 64 KiB。")}</small>
+        <p id="upload-note" role="status"></p>
+      </fieldset>
+      <button type="button" id="abort-upload" hidden>${t("Stop upload", "停止上传")}</button>
+      <fieldset id="sample"><legend>${t("Quarterly data · Passages to retain", "季度数据 · 选择允许保留的片段")}</legend>
         <label><input type="checkbox" name="passage" value="q1"> ${t("Q1 request count", "第一季度请求数")}</label>
         <label><input type="checkbox" name="passage" value="q2"> ${t("Q2 request count", "第二季度请求数")}</label>
         <label><input type="checkbox" name="passage" value="period"> ${t("Reporting period", "统计周期")}</label>
@@ -56,7 +70,7 @@ function mount(root, context) {
       <button type="submit" disabled>${t("Start research", "开始研究")}</button>
     </form>
     <aside hidden><h2>${t("Capture coverage", "采集覆盖情况")}</h2>
-      <output aria-live="polite"></output><p id="reason"></p>
+      <output aria-live="polite"></output><small id="details"></small><p id="reason"></p>
       <small id="expiry"></small>
       <small>${t("Passage capture only. Claims are unverified.", "仅记录可见片段，尚未核验报告主张。")}</small>
       <button id="open" hidden>${t("Open conversation", "查看会话")}</button>
@@ -81,13 +95,20 @@ function mount(root, context) {
     listRevision = 0,
     revision = 0;
   const live = () => !disposed && !context.signal.aborted;
+  get("#upload-choice").hidden = !allowUploads;
+  const upload = allowUploads
+    ? uploads(panel, context, t, live, () => {
+        request = undefined;
+        update();
+      })
+    : null;
   const selected = () => new FormData(form).getAll("passage");
   function update() {
     get("button[type=submit]").disabled =
       busy ||
       !form.elements.opt.checked ||
       !form.elements.question.value.trim() ||
-      !selected().length;
+      (upload?.active() ? !upload.ready() : !selected().length);
   }
   function failed() {
     get("[role=alert]").textContent = t(
@@ -97,6 +118,22 @@ function mount(root, context) {
     if (study) get("#refresh").hidden = false;
   }
   const labels = {
+    read_revision_unproven: t("File revision unconfirmed", "无法确认读取版本"),
+    revision_conflict: t("File revision changed", "文件版本冲突"),
+    ambiguous_location: t("Location is ambiguous", "原文位置不唯一"),
+    missing_row: t("Missing row label", "缺少行名"),
+    missing_operand: t("Missing operand", "缺少操作数"),
+    missing_metric: t("Missing metric", "缺少指标"),
+    missing_unit: t("Missing unit", "缺少单位"),
+    missing_header: t("Missing header", "缺少表头"),
+    missing_separator: t("Table structure unconfirmed", "表格结构未确认"),
+    missing_structure: t("Table structure unresolved", "无法确定表格结构"),
+    unsupported_transform: t(
+      "Unrecognized transformation",
+      "无法确定变换后的内容",
+    ),
+    no_eligible_read: t("No eligible read", "没有符合条件的读取"),
+    external_pointer: t("File reference only", "仅返回文件指针"),
     pending: t("Collecting", "采集中"),
     complete: t("Complete", "采集完整"),
     paused: t("Paused", "已暂停"),
@@ -107,6 +144,10 @@ function mount(root, context) {
     store_error: t("Could not save excerpts", "片段未能保存"),
     parse_error: t("Unsupported result", "无法解析工具结果"),
     missing_result_identity: t("Missing message ID", "缺少消息标识"),
+    host_copy_may_remain: t(
+      "Imported files may remain in the host thread",
+      "已导入的文件可能仍保留在宿主会话中",
+    ),
     admission_failed: t("Study could not start", "研究启动失败"),
     admission_unknown: t("Run admission uncertain", "运行受理状态待确认"),
     pending_checkpoint: t("Pending graph steps", "仍有待执行步骤"),
@@ -179,6 +220,14 @@ function mount(root, context) {
       data.selected_count == null
         ? status
         : `${data.covered_count} / ${data.selected_count} · ${status}`;
+    get("#details").textContent =
+      data.replay_status &&
+      !["cancelled", "deleted"].includes(data.capture_status)
+        ? t(
+            `Complete context ${data.context_count} / ${data.selected_count} · Full revision ${data.revision_count} / ${data.selected_count}. Upload access cannot be rechecked for replay.`,
+            `上下文齐全 ${data.context_count} / ${data.selected_count} · 版本依据充分 ${data.revision_count} / ${data.selected_count}。无法重验历史上传访问权，原文回看受限。`,
+          )
+        : "";
     get("#expiry").textContent =
       t("Study expires ", "研究记录到期时间 ") + expiry(data);
     get("#reason").textContent = [
@@ -210,6 +259,12 @@ function mount(root, context) {
     clearTimeout(timer);
     get("[role=alert]").textContent = "";
     try {
+      if (name === "start_study" && upload?.active()) {
+        upload.lock(true);
+        form.elements.question.disabled = form.elements.opt.disabled = true;
+        body.batch_id = await upload.transfer(body.request_id);
+        if (!live() || current !== revision) return;
+      }
       const data = await context.callBackend(name, body);
       if (!live() || current !== revision) return;
       const changed = study?.capture_status !== data.capture_status;
@@ -219,12 +274,14 @@ function mount(root, context) {
       if (changed || name !== "get_study") loadRecent();
       if (name === "start_study") {
         request = undefined;
+        upload?.accepted();
         form.elements.opt.checked = false;
         update();
       }
-    } catch {
+    } catch (error) {
       if (!live() || current !== revision) return;
       if (name === "start_study") {
+        upload?.rejected(error);
         busy = false;
         loadRecent();
       }
@@ -235,10 +292,19 @@ function mount(root, context) {
           "Conversation details are unavailable. You can still manage your local capture.",
           "暂时无法获取会话详情。仍可管理本次研究的本地采集记录。",
         );
+      } else if (name === "start_study" && upload?.aborted()) {
+        form.elements.opt.checked = false;
+        request = undefined;
+        get("[role=alert]").textContent = t(
+          "Upload stopped. No study was started.",
+          "已停止上传，没有启动研究。",
+        );
       } else failed();
       update();
     } finally {
       if (live() && current === revision) {
+        upload?.lock(false);
+        form.elements.question.disabled = form.elements.opt.disabled = false;
         recent.disabled = false;
         get("#cancel").disabled = false;
         get("#erase").disabled = false;
@@ -248,7 +314,12 @@ function mount(root, context) {
   function refresh() {
     return action("get_study", { study_id: study.study_id });
   }
-  form.oninput = () => {
+  form.oninput = (event) => {
+    if (event.target === form.elements.opt) {
+      update();
+      return;
+    }
+    if (event.target === form.elements.question) upload?.resetPending();
     request = undefined;
     update();
   };
@@ -265,10 +336,11 @@ function mount(root, context) {
     ).join("");
     action("start_study", {
       request_id: request,
-      fixture_id: "quarter-v1",
+      ...(upload?.active()
+        ? {}
+        : { fixture_id: "quarter-v1", selected: selected() }),
       opt_in: true,
       question: form.elements.question.value.trim(),
-      selected: selected(),
     });
   };
   get("#refresh").onclick = refresh;
@@ -301,6 +373,7 @@ function mount(root, context) {
   return {
     dispose() {
       disposed = true;
+      upload?.clear();
       clearTimeout(timer);
       panel.remove();
       css.remove();

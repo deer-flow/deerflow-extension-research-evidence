@@ -1,7 +1,10 @@
 """Control acknowledgement, lifecycle order and fault injection deterministically."""
 
 import asyncio
+import base64
+import hashlib
 import sqlite3
+import time
 from dataclasses import replace
 from threading import Event
 from unittest.mock import AsyncMock
@@ -16,12 +19,13 @@ from deerflow_extension_api import (
     ExtensionPrincipal,
     TaskStopDetail,
 )
-from test_observer import INFO, PATH, request_for, result
+from test_observer import INFO, PATH, ROW, WEEKLY, clipped, request_for, result, show
 
 from deerflow_extension_research_evidence.actions import Actions
 from deerflow_extension_research_evidence.observer import MAX_SCAN, Capture, VisibleObserver
 from deerflow_extension_research_evidence.selection import LINES, SOURCE, SOURCE_DIGEST
 from deerflow_extension_research_evidence.service import ResearchService
+from deerflow_extension_research_evidence.sources import CHUNK, MAX_FILE, Uploads
 from deerflow_extension_research_evidence.store import Store
 
 PAYLOAD = {
@@ -748,3 +752,542 @@ async def test_cancelled_retry_does_not_abandon_original_reservation(host, monke
         await pending
     assert host.rows("SELECT id, capture_status FROM studies") == [(view["study_id"], "pending")]
     host.runs.start.assert_awaited_once()
+
+
+@pytest_asyncio.fixture
+async def uploaded(host):
+    host.service.uploads = Uploads()
+    host.ctx = replace(host.ctx, settings={"enabled": True, "controlled_uploads": True})
+
+    def receipt(*, thread_id, filename, content):
+        name = f"artifact-{'a' * 32}-{filename}"
+        return dict(
+            filename=name,
+            path="/mnt/user-data/uploads/" + name,
+            sha256=hashlib.sha256(content).hexdigest(),
+            size=len(content),
+        )
+
+    host.runs.import_artifact.side_effect = receipt
+    return host
+
+
+def spec(raw, selections=None):
+    return {"type": "md", "size": len(raw), "selections": selections or [ROW]}
+
+
+async def sealed(h, files=None):
+    files = files or [(WEEKLY.encode(), [ROW])]
+    data = {"request_id": "upload-1", "opt_in": True, "files": [spec(raw, sel) for raw, sel in files]}
+    result = await h.actions.begin_upload(data, h.ctx)
+    assert result["batch_id"] == (await h.actions.begin_upload(data, h.ctx))["batch_id"]
+    batch = {"batch_id": result["batch_id"]}
+    for sid, (raw, _) in zip(result["source_ids"], files, strict=True):
+        for offset in range(0, len(raw), CHUNK):
+            msg = batch | dict(
+                index=offset // CHUNK, source_id=sid, data=base64.b64encode(raw[offset : offset + CHUNK]).decode()
+            )
+            first = await h.actions.append_upload_chunk(msg, h.ctx)
+            assert first == await h.actions.append_upload_chunk(msg, h.ctx)
+    complete = await h.actions.seal_upload(batch, h.ctx)
+    assert complete == await h.actions.seal_upload(batch, h.ctx)
+    return batch | dict(request_id="research-1", question="QUESTION NOT STORED", opt_in=True)
+
+
+async def admitted(h, files=None):
+    payload = await sealed(h, files)
+    view = await h.actions.start_study(payload, h.ctx)
+    cap = await h.bind()
+    assert cap
+    source = cap.selection.sources[0]
+    req = request_for(h.task)
+    req.tool_call["args"] = {"path": source.path}
+    return payload, view, cap, req, source
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"opt_in": False},
+        {"path": "arbitrary"},
+        {"owner": "other"},
+        {"files": []},
+        {"files": [spec(b"a")] * 5},
+        {"files": [spec(b"")]},
+        {"files": [dict(spec(b"x"), size=MAX_FILE + 1)]},
+        {"files": [dict(spec(b"x"), type="pdf")]},
+        {"files": [dict(spec(b"x"), selections=[])]},
+        {"files": [spec(b"x", [dict(kind="text", line=True)])]},
+    ],
+)
+async def test_invalid_upload_admission(uploaded, changes):
+    h = uploaded
+    with pytest.raises(ValueError):
+        await h.actions.begin_upload(dict(opt_in=True, request_id="r", files=[spec(b"a")]) | changes, h.ctx)
+    assert not h.service.uploads.batches
+    h.runs.create_thread.assert_not_called()
+
+
+async def test_uploads_disabled_by_default_even_with_browser_setting(host):
+    ctx = replace(host.ctx, settings={"enabled": True, "controlled_uploads": True})
+    for name in ["begin_upload", "append_upload_chunk", "seal_upload", "discard_upload"]:
+        with pytest.raises(AgentRunError) as err:
+            await getattr(host.actions, name)({}, ctx)
+        assert err.value.status_code == 403
+    with pytest.raises(AgentRunError):
+        await host.actions.start_study(dict(opt_in=True, question="x", batch_id="x", request_id="r"), ctx)
+
+
+async def test_chunk_order_access_and_expiry(uploaded):
+    h = uploaded
+    data = dict(opt_in=True, request_id="r", files=[spec(b"ab")])
+    reply = await h.actions.begin_upload(data, h.ctx)
+    ref = {"batch_id": reply["batch_id"]}
+    chunk = ref | dict(source_id=reply["source_ids"][0], index=0, data="YWI=")
+    other = replace(h.ctx, principal=ExtensionPrincipal("bob"))
+    for name, payload in [("append_upload_chunk", chunk), ("discard_upload", ref), ("seal_upload", ref)]:
+        with pytest.raises(AgentRunError) as exc:
+            await getattr(h.actions, name)(payload, other)
+        assert exc.value.status_code == 404
+    for invalid in [dict(index=1), dict(data="bad"), dict(index=-1), dict(data="YQ==")]:
+        with pytest.raises(ValueError):
+            await h.actions.append_upload_chunk(chunk | invalid, h.ctx)
+    await h.actions.append_upload_chunk(chunk, h.ctx)
+    with pytest.raises(AgentRunError):
+        await h.actions.append_upload_chunk(chunk | dict(data="YWM="), h.ctx)
+    batch = h.service.uploads.batches[reply["batch_id"]]
+    batch.deadline = 0
+    with pytest.raises(AgentRunError):
+        await h.actions.seal_upload(ref, h.ctx)
+    assert not batch.sources[0].raw and not h.service.uploads.batches
+
+
+@pytest.mark.parametrize("raw", [b"\x80", b"a\rb", b" \n", b"a\x00b"])
+async def test_reject_bad_text_and_release(uploaded, raw):
+    with pytest.raises(ValueError):
+        await sealed(uploaded, [(raw, [dict(kind="text", line=1)])])
+    assert not uploaded.service.uploads.batches
+
+
+async def test_split_utf8_chunk_and_discard(uploaded):
+    raw = b"a" * (CHUNK - 1) + "甲\ntext".encode()
+    payload = await sealed(uploaded, [(raw, [dict(kind="text", line=2)])])
+    batch = uploaded.service.uploads.batches[payload["batch_id"]]
+    assert batch.sources[0].digest == hashlib.sha256(raw).hexdigest()
+    assert batch.sources[0].targets[0].span.start_byte == CHUNK + 3
+    await uploaded.actions.discard_upload({"batch_id": batch.id}, uploaded.ctx)
+    assert not batch.sources[0].raw and batch.sources[0].index is None
+    with pytest.raises(AgentRunError):
+        await uploaded.actions.start_study(payload, uploaded.ctx)
+
+
+@pytest.mark.parametrize("cancel_original", [False, True])
+async def test_cancel_during_upload_reservation_only_releases_own_batch(uploaded, monkeypatch, cancel_original):
+    h = uploaded
+    payload = await sealed(h)
+    batch = h.service.uploads.batches[payload["batch_id"]]
+    store = h.service.store
+    reserve = store.reserve
+    entered, proceed = Event(), Event()
+
+    def blocked(*args):
+        entered.set()
+        assert proceed.wait(5)
+        return reserve(*args)
+
+    monkeypatch.setattr(store, "reserve", blocked)
+    original = asyncio.create_task(h.actions.start_study(payload, h.ctx))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        cancelled = original
+        if not cancel_original:
+            cancelled = asyncio.create_task(h.actions.start_study(payload, h.ctx))
+            await asyncio.sleep(0)
+        cancelled.cancel()
+        await asyncio.sleep(0)
+    finally:
+        proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    if cancel_original:
+        assert not batch.sources[0].raw and not h.service.uploads.batches
+        assert h.rows("SELECT capture_status FROM studies") == [("incomplete",)]
+        h.runs.start.assert_not_awaited()
+    else:
+        view = await original
+        assert view["capture_status"] == "pending" and batch.state == "active"
+        assert (await h.actions.start_study(payload, h.ctx))["study_id"] == view["study_id"]
+        h.runs.import_artifact.assert_awaited_once()
+        assert h.runs.import_artifact.await_args.kwargs["content"] == WEEKLY.encode()
+        h.runs.start.assert_awaited_once()
+
+
+async def test_capacity_rejection_releases_upload_before_next_begin(uploaded, monkeypatch):
+    h = uploaded
+    payload = await sealed(h)
+    monkeypatch.setattr("deerflow_extension_research_evidence.store.MAX_ACTIVE", 0)
+    with pytest.raises(AgentRunError) as err:
+        await h.actions.start_study(payload, h.ctx)
+    assert err.value.status_code == 429 and not h.service.uploads.batches
+    await h.actions.begin_upload(dict(request_id="edited", opt_in=True, files=[spec(WEEKLY.encode())]), h.ctx)
+
+
+async def test_batch_is_bound_once_and_deletion_never_restores_excerpts(uploaded):
+    h = uploaded
+    payload = await sealed(h)
+    with pytest.raises(AgentRunError):
+        await h.actions.start_study(payload, replace(h.ctx, principal=ExtensionPrincipal("bob")))
+    views = await asyncio.gather(*(h.actions.start_study(payload, h.ctx) for _ in range(5)))
+    assert len({v["study_id"] for v in views}) == 1
+    with pytest.raises(AgentRunError):
+        await h.actions.start_study(payload | dict(request_id="r2"), h.ctx)
+    cap = await h.bind()
+    source = cap.selection.sources[0]
+    req = request_for(h.task)
+    req.tool_call["args"] = {"path": source.path}
+    show(req, source, WEEKLY)
+    show(req, source, WEEKLY, message="second")
+    await h.stop()
+    final = await h.finished(views[0])
+    assert final["context_count"] == final["revision_count"] == final["covered_count"] == 2
+    assert not source.raw and not source.index and not h.service.uploads.batches
+    assert len(h.rows("SELECT * FROM source_fragments")) == 8
+    assert len(h.rows("SELECT * FROM visible_spans")) == 16
+    assert await h.actions.start_study(payload, h.ctx) == final
+    with pytest.raises(AgentRunError):
+        await h.actions.start_study(payload | dict(question="new"), h.ctx)
+    assert (
+        "甲组" not in repr(final)
+        and "乙组".encode() not in (h.service.store.directory / "studies.sqlite3").read_bytes()
+    )
+    ref = {"study_id": final["study_id"]}
+    deleted = await h.actions.delete_excerpts(ref, h.ctx)
+    assert deleted == await h.actions.delete_excerpts(ref, h.ctx)
+    assert deleted["selected_count"] == 2 and deleted["covered_count"] == 0
+    assert h.rows("SELECT selected FROM studies") == [("[]",)]
+    assert (await h.actions.start_study(payload, h.ctx))["capture_status"] == "deleted"
+    for name in (
+        "study_sources",
+        "study_targets",
+        "observations",
+        "source_reads",
+        "source_fragments",
+        "visible_spans",
+        "coverage",
+        "target_gaps",
+    ):
+        assert not h.rows("SELECT * FROM " + name)
+    h.runs.start.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", ["first", "second", "timeout", "cancel", "cancel-last", "cancel-task"])
+async def test_partial_import_failure_starts_no_run(uploaded, failure):
+    h = uploaded
+    data = (WEEKLY.encode(), [ROW])
+    payload = await sealed(h, [data, data])
+    original = h.runs.import_artifact.side_effect
+
+    async def bad(**args):
+        receipt = original(**args)
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "cancel-task":
+            raise asyncio.CancelledError
+        if failure == "cancel" or (failure == "cancel-last" and h.runs.import_artifact.call_count == 2):
+            [(study,)] = h.rows("SELECT id FROM studies")
+            await h.actions.cancel_study({"study_id": study}, h.ctx)
+        elif failure in ("first", "second") and h.runs.import_artifact.call_count == (2 if failure == "second" else 1):
+            receipt["sha256"] = "0" * 64
+        return receipt
+
+    h.runs.import_artifact.side_effect = bad
+    if failure == "cancel-task":
+        with pytest.raises(asyncio.CancelledError):
+            await h.actions.start_study(payload, h.ctx)
+        view = await h.actions.start_study(payload, h.ctx)
+    else:
+        view = await h.actions.start_study(payload, h.ctx)
+    reason = "cancelled" if failure in ("cancel", "cancel-last") else "admission_failed"
+    assert set(view["reason_codes"]) == {reason, "host_copy_may_remain"}
+    assert view["selected_count"] == 4 and not view["covered_count"]
+    assert h.runs.import_artifact.await_count == (2 if failure in ("second", "cancel-last") else 1)
+    assert not h.service.uploads.batches and not h.rows("SELECT * FROM study_sources")
+    h.runs.start.assert_not_called()
+
+
+async def test_cancel_before_first_import_does_not_warn_about_host_copy(uploaded):
+    h = uploaded
+    payload = await sealed(h)
+
+    async def create():
+        [(study,)] = h.rows("SELECT id FROM studies")
+        await h.actions.cancel_study({"study_id": study}, h.ctx)
+        return "thread"
+
+    h.runs.create_thread.side_effect = create
+    view = await h.actions.start_study(payload, h.ctx)
+    assert view["reason_codes"] == ["cancelled"] and view["selected_count"] == 2
+    h.runs.import_artifact.assert_not_awaited()
+    assert not h.service.uploads.batches
+
+
+async def test_partial_visibility_one_operand_and_missing_header(uploaded):
+    h = uploaded
+    _, view, cap, req, source = await admitted(h)
+    visible, trail = clipped(WEEKLY, WEEKLY.index("| 8 |"))
+    show(req, source, visible, trail=trail)
+    await h.stop()
+    final = await h.finished(view)
+    assert final["covered_count"] == final["context_count"] == 1
+    assert not final["revision_count"]
+    assert {"truncated", "missing_operand"} <= set(final["reason_codes"])
+    assert h.rows("SELECT quote FROM source_fragments WHERE quote IN ('8','10')") == [("10",)]
+
+
+async def test_combine_three_independent_ranges_preserves_weakest_basis(uploaded):
+    h = uploaded
+    _, view, _, req, source = await admitted(h)
+    for start, end in [(1, 1), (3, 4), (5, 5)]:
+        req.tool_call["args"].update(start_line=start, end_line=end)
+        show(req, source, "\n".join(WEEKLY.splitlines()[start - 1 : end]), message=str(start))
+    await h.stop()
+    final = await h.finished(view)
+    assert final["covered_count"] == final["context_count"] == 2 and final["revision_count"] == 0
+    assert final["verification_status"] == "unverified"
+    assert len(h.rows("SELECT * FROM source_reads")) == 3
+
+
+@pytest.mark.parametrize("mode", ["cancel", "authority", "outline", "rollback", "mixed", "appended"])
+async def test_upload_stop_cleanup_and_isolation(uploaded, mode):
+    h = uploaded
+    data = (WEEKLY.encode(), [ROW])
+    _, view, cap, req, source = await admitted(h, [data, data])
+    if mode != "outline":
+        show(req, source, WEEKLY)
+    if mode == "cancel":
+        await h.actions.cancel_study({"study_id": view["study_id"]}, h.ctx)
+    if mode == "authority":
+        h.runs.get_state.side_effect = AgentRunError(403, "revoked")
+    if mode in ("mixed", "appended"):
+        if mode == "appended":
+            req.tool_call["args"].update(start_line=7, end_line=7)
+        show(req, source, WEEKLY, marked="0" * 64, message="changed")
+        other = cap.selection.sources[1]
+        req.tool_call["args"] = {"path": other.path}
+        show(req, other, WEEKLY, message="other")
+    if mode == "rollback":
+        with sqlite3.connect(h.service.store.directory / "studies.sqlite3") as db:
+            db.execute("""CREATE TRIGGER fail_before_insert BEFORE INSERT ON visible_spans
+                BEGIN SELECT RAISE(ABORT,'rolled back'); END""")
+    await h.stop()
+    final = await h.finished(view)
+    assert not source.raw and not source.index
+    if mode in ("mixed", "appended"):
+        assert final["covered_count"] == 2 and final["selected_count"] == 4
+        assert "revision_conflict" in final["reason_codes"]
+        assert h.rows("SELECT DISTINCT source_id FROM source_reads") == [(other.id,)]
+    else:
+        assert not h.rows("SELECT * FROM source_fragments") and not h.rows("SELECT * FROM study_sources")
+        assert {
+            "cancel": "cancelled",
+            "authority": "authority_lost",
+            "outline": "no_eligible_read",
+            "rollback": "store_error",
+        }[mode] in final["reason_codes"]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_legacy_migration_preserves_owner_receipts_and_pending_gap(tmp_path, broken):
+    root = tmp_path / "ledger"
+    root.mkdir(mode=0o700)
+    with sqlite3.connect(root / "studies.sqlite3") as db:
+        db.executescript("""
+        CREATE TABLE studies (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            execution_key TEXT NOT NULL UNIQUE, fixture TEXT NOT NULL, source_digest TEXT NOT NULL,
+            selected TEXT NOT NULL, expires INTEGER NOT NULL, thread TEXT, path TEXT, incarnation TEXT,
+            run TEXT, task TEXT,
+            acknowledged INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+            run_status TEXT NOT NULL DEFAULT 'pending', capture_status TEXT NOT NULL DEFAULT 'pending',
+            UNIQUE(owner, request), UNIQUE(thread, incarnation, run, task)
+        );
+        CREATE TABLE observations(study TEXT REFERENCES studies(id) ON DELETE CASCADE, message TEXT NOT NULL,
+            digest TEXT, transforms TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(study,message));
+        CREATE TABLE fragments(study TEXT, message TEXT, ordinal INTEGER, selector TEXT, excerpt TEXT, digest TEXT,
+            PRIMARY KEY(study,message,ordinal),
+            FOREIGN KEY(study,message) REFERENCES observations(study,message) ON DELETE CASCADE);
+        """)
+        for name in ("pending", "deleted", "complete"):
+            db.execute(
+                """INSERT INTO studies
+                (id,owner,request,fingerprint,execution_key,fixture,source_digest,selected,expires,capture_status)
+                VALUES (?,'alice',?,'fp',?,'quarter-v1','digest','["q1"]',?,?)""",
+                (name, name, name, int(time.time() + 600), name),
+            )
+        db.execute("""INSERT INTO observations VALUES ('complete','m','digest','[]','complete')""")
+        db.execute("INSERT INTO fragments VALUES ('complete','m',1,'q1','kept','digest')")
+        if broken:
+            db.execute("INSERT INTO fragments VALUES ('orphan','m',1,'q1','orphan','digest')")
+    if broken:
+        with pytest.raises(ValueError, match="Invalid ledger migration"):
+            await ResearchService(root).start(None)
+        with sqlite3.connect(root / "studies.sqlite3") as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (0,)
+            assert "batch" not in {col[1] for col in db.execute("PRAGMA table_info(studies)")}
+            assert db.execute("SELECT count(*) FROM fragments").fetchone() == (2,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('studies_v2','study_sources')").fetchall()
+            db.execute("DELETE FROM fragments WHERE study='orphan'")
+    service = ResearchService(root, controlled_uploads=True)
+    await service.start(None)
+    store = service.store
+    try:
+        for status in ["complete", "deleted", "pending"]:
+            row = await store.call(store.read, "alice", status)
+            if status == "pending":
+                assert row["reason_codes"] == ["restart_gap"]
+            else:
+                assert row["capture_status"] == status
+            assert "revision_count" not in row
+        with sqlite3.connect(root / "studies.sqlite3") as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (2,)
+            assert db.execute("SELECT study FROM observations").fetchall() == [("complete",)]
+            assert db.execute("SELECT excerpt FROM fragments").fetchall() == [("kept",)]
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        await store.call(store.delete_excerpts, "alice", "complete")
+        with sqlite3.connect(root / "studies.sqlite3") as db:
+            assert not db.execute("SELECT * FROM fragments").fetchall()
+    finally:
+        await service.stop()
+
+
+async def test_temporary_b3_handoff_is_scoped_and_has_context(uploaded, monkeypatch):
+    h = uploaded
+    results = []
+    original = h.service.store.finish
+
+    def record(*args):
+        results.append(original(*args))
+        return results[-1]
+
+    monkeypatch.setattr(h.service.store, "finish", record)
+    _, view, _, req, source = await admitted(h)
+    show(req, source, WEEKLY)
+    assert not results
+    await h.stop()
+    await h.finished(view)
+    [evidence] = results
+    item = next(f for f in evidence.fragments if f.quote == "8")
+    args = dict(access_ref=item.access_ref, revision_id=source.digest, target=item.fragment_id)
+    value, context = evidence.resolve(**args)
+    assert value.source_span["start_byte"] == 101 and not value.missing_roles and value.read_basis == "full_visible"
+    assert {c.quote for c in context} == {"甲组", "", "平均响应时间", "分钟", "第2周"}
+    assert evidence.resolve(**(args | dict(revision_id="other"))) is None
+    assert evidence.resolve(**(args | dict(access_ref=("bob",) + item.access_ref[1:]))) is None
+
+
+async def test_conversion_and_incidental_reads_keep_authorized_coordinates_only(uploaded):
+    h = uploaded
+    raw = b"heading\r\nconverted text\r\n"
+    meta = spec(raw, [{"kind": "text", "line": 2}]) | dict(derived=True)
+    reply = await h.actions.begin_upload(dict(opt_in=True, request_id="r", files=[meta]), h.ctx)
+    ref = {"batch_id": reply["batch_id"]}
+    await h.actions.append_upload_chunk(
+        ref | dict(source_id=reply["source_ids"][0], index=0, data=base64.b64encode(raw).decode()), h.ctx
+    )
+    manifest = await h.actions.seal_upload(ref, h.ctx)
+    assert manifest["sources"][0]["kind"] == "derived_text"
+    view = await h.actions.start_study(ref | dict(opt_in=True, request_id="run", question="test"), h.ctx)
+    cap = await h.bind()
+    source = cap.selection.sources[0]
+    req = request_for(h.task)
+    req.tool_call["args"] = {"path": source.path}
+    show(req, source, raw.decode())
+    req.tool_call["args"].update(start_line=1, end_line=1)
+    show(req, source, "heading", message="unrelated")
+    await h.stop()
+    assert (await h.finished(view))["capture_status"] == "complete"
+    assert h.rows("SELECT kind,quote FROM study_sources JOIN source_fragments USING(study)") == [
+        ("derived_text", "converted text")
+    ]
+    with sqlite3.connect(h.service.store.directory / "studies.sqlite3") as db:
+        db.execute("UPDATE studies SET expires=0")
+    await h.service.store.call(h.service.store.expire)
+    assert not h.rows("SELECT * FROM source_fragments")
+    assert not h.rows("PRAGMA foreign_key_check")
+
+
+async def test_abandon_while_indexing_releases_only_after_worker_exits(uploaded, monkeypatch):
+    h = uploaded
+    raw = WEEKLY.encode()
+    res = await h.actions.begin_upload(dict(request_id="request", opt_in=True, files=[spec(raw)]), h.ctx)
+    batch = h.service.uploads.batches[res["batch_id"]]
+    ref = {"batch_id": batch.id}
+    await h.actions.append_upload_chunk(
+        ref | dict(source_id=batch.sources[0].id, index=0, data=base64.b64encode(raw).decode()), h.ctx
+    )
+    entered, proceed = Event(), Event()
+    original = batch.seal
+
+    def delayed():
+        entered.set()
+        assert proceed.wait(5)
+        original()
+
+    monkeypatch.setattr(batch, "seal", delayed)
+    task = asyncio.create_task(h.actions.seal_upload(ref, h.ctx))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        await h.actions.discard_upload(ref, h.ctx)
+        assert batch.sources[0].raw
+    finally:
+        proceed.set()
+    with pytest.raises(ValueError):
+        await task
+    assert not h.service.uploads.batches and not batch.sources[0].raw and batch.sources[0].index is None
+
+
+async def test_capacity_rejected_before_allocation(uploaded, monkeypatch):
+    from deerflow_extension_research_evidence import sources
+
+    monkeypatch.setattr(sources, "CAPACITY", MAX_FILE)
+    with pytest.raises(AgentRunError) as exc:
+        await uploaded.actions.begin_upload(
+            dict(request_id="reserve", opt_in=True, files=[dict(spec(b"x"), size=MAX_FILE)]), uploaded.ctx
+        )
+    assert exc.value.status_code == 429 and not uploaded.service.uploads.batches
+
+
+async def test_batches_discarded_after_restart(uploaded):
+    h = uploaded
+    _, view, cap, req, source = await admitted(h)
+    show(req, source, WEEKLY)
+    await h.service.stop()
+    assert not source.raw and not cap.pending and not h.service.uploads.batches
+    service = ResearchService(h.service.store.directory, controlled_uploads=True)
+    await service.start(None)
+    try:
+        result = await service.store.call(service.store.read, "alice", view["study_id"])
+        assert result["reason_codes"] == ["restart_gap"]
+        assert not h.rows("SELECT * FROM study_sources")
+    finally:
+        await service.stop()
+
+
+async def test_header_only_does_not_persist_orphan_context(uploaded):
+    h = uploaded
+    _, view, _, req, source = await admitted(h)
+    req.tool_call["args"].update(start_line=1, end_line=4)
+    show(req, source, "\n".join(WEEKLY.splitlines()[:4]))
+    await h.stop()
+    final = await h.finished(view)
+    assert final["covered_count"] == 0 and "missing_operand" in final["reason_codes"]
+    assert not h.rows("SELECT * FROM source_fragments")
+
+
+async def test_ordinary_upload_cannot_be_claimed_by_path(uploaded):
+    with pytest.raises(AgentRunError) as exc:
+        await uploaded.actions.start_study(
+            dict(opt_in=True, request_id="r", question="q", upload_path=PATH), uploaded.ctx
+        )
+    assert exc.value.status_code == 422 and "unverifiable_upload" in str(exc.value)
+    uploaded.runs.import_artifact.assert_not_called()

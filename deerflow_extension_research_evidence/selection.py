@@ -1,4 +1,4 @@
-"""The only B1 material is this public synthetic fixture. No arbitrary path inputs."""
+"""Pinned built-in read adapter and the legacy B1 synthetic fixture."""
 
 import hashlib
 from dataclasses import dataclass
@@ -19,6 +19,25 @@ SOURCE_DIGEST = hashlib.sha256(SOURCE).hexdigest()
 HEADER = "Source lines (for exact edits, copy the text after the first ' | '):"
 
 
+def reader_args(request):
+    tool = request.tool
+    func = getattr(tool, "func", None)
+    coro = getattr(tool, "coroutine", None)
+    call = request.tool_call
+    args = call.get("args")
+    if not (
+        call.get("name") == getattr(tool, "name", None) == "read_file"
+        and getattr(func, "__module__", None) == "deerflow.sandbox.tools"
+        and func.__name__ == "read_file_tool"
+        and getattr(coro, "__module__", None) == "deerflow.sandbox.tools"
+        and coro.__name__ == "_read_file_tool_async"
+        and isinstance(args, dict)
+        and args.keys() <= {"path", "description", "start_line", "end_line", "start_column"}
+    ):
+        return None
+    return args
+
+
 @dataclass(frozen=True)
 class Selection:
     path: str
@@ -26,21 +45,8 @@ class Selection:
 
     def window(self, request):
         """Restrict the adapter to the pinned host's built-in reader and receipt."""
-        tool = request.tool
-        func = getattr(tool, "func", None)
-        coro = getattr(tool, "coroutine", None)
-        call = request.tool_call
-        args = call.get("args")
-        if not (
-            call.get("name") == getattr(tool, "name", None) == "read_file"
-            and getattr(func, "__module__", None) == "deerflow.sandbox.tools"
-            and func.__name__ == "read_file_tool"
-            and getattr(coro, "__module__", None) == "deerflow.sandbox.tools"
-            and coro.__name__ == "_read_file_tool_async"
-            and isinstance(args, dict)
-            and args.get("path") == self.path
-            and args.keys() <= {"path", "description", "start_line", "end_line", "start_column"}
-        ):
+        args = reader_args(request)
+        if not args or args.get("path") != self.path:
             return None
         start = args.get("start_line")
         end = args.get("end_line")

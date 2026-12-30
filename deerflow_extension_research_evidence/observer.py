@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 
 from deerflow_extension_api import TaskInfo, task_store_from_runtime
@@ -13,12 +13,13 @@ from langchain_core.messages import RemoveMessage, ToolMessage, convert_to_messa
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
+from .positions import MAX_EXCERPT, MAX_SCAN, MAX_TARGETS, Match, Window, match_read
 from .selection import Selection
+from .sources import Batch
 
-MAX_FRAGMENTS = 64
-MAX_FRAGMENT_BYTES = 2048
+MAX_FRAGMENTS = MAX_TARGETS
+MAX_FRAGMENT_BYTES = MAX_EXCERPT
 MAX_BYTES = 64 * 1024
-MAX_SCAN = 128 * 1024
 MAX_OBSERVATIONS = 64
 
 
@@ -59,11 +60,21 @@ def tool_messages(result):
 
 
 @dataclass(frozen=True)
+class Read:
+    source_id: str
+    call: str
+    window: Window
+    marked: bool
+    result: Match
+
+
+@dataclass(frozen=True)
 class Observation:
     digest: str
     excerpts: tuple[tuple[str, str], ...]
     transforms: tuple[str, ...]
     transform_digest: str
+    read: Read | None = None
 
 
 def visible_result(msg, selection, window):
@@ -99,6 +110,14 @@ def visible_result(msg, selection, window):
     transforms = tuple(t["kind"] for t in trail if t["kind"] in ("truncated", "externalized"))
     digest = hashlib.sha256(json.dumps(blocks, ensure_ascii=False).encode()).hexdigest()
     transform_digest = hashlib.sha256(json.dumps(trail, sort_keys=True).encode()).hexdigest()
+    if isinstance(selection, Batch):
+        source, bounds = window
+        mark = msg.additional_kwargs.get("deerflow_read_mark")
+        result = match_read(source, bounds, blocks, trail, mark)
+        read = Read(source.id, msg.tool_call_id, bounds, mark is not None, result)
+        return Observation(
+            digest, tuple((key, text) for key, text, _, _ in result.passages), transforms, transform_digest, read
+        )
     return Observation(digest, selection.excerpts(blocks, window, bool(transforms)), transforms, transform_digest)
 
 
@@ -107,11 +126,12 @@ class Capture:
     """One task's bounded, keyed queue. Seal before passing it to the writer."""
 
     info: TaskInfo
-    selection: Selection
+    selection: Selection | Batch
     deadline: float
     incarnation: str | None = None
     pending: dict[str, Observation] = field(default_factory=dict)
     conflicts: set[str] = field(default_factory=set)
+    quarantined: set[str] = field(default_factory=set)
     reasons: set[str] = field(default_factory=set)
     closed: bool = False
     lock: Lock = field(default_factory=Lock, repr=False)
@@ -157,15 +177,23 @@ class Capture:
         if request.tool_call.get("name") != "read_file":
             return
         args = request.tool_call.get("args")
-        if isinstance(args, dict) and isinstance(args.get("path"), str) and args["path"] != self.selection.path:
-            return
-        window = self.selection.window(request)
+        path = args.get("path") if isinstance(args, dict) else None
+        batch = isinstance(self.selection, Batch)
+        selected = self.selection.find(path) if batch else path == self.selection.path
+        window = self.selection.window(request) if selected else None
         call_id = request.tool_call.get("id")
-        if not window or not call_id:
-            self.reasons.add("scope_mismatch")
+        if not window or not isinstance(call_id, str) or not call_id or len(call_id) > 256:
+            if selected or not isinstance(path, str):
+                self.reasons.add("scope_mismatch")
+            if batch:
+                for msg in tool_messages(result):
+                    if msg.id in self.pending:
+                        self._reject(msg.id, "scope_mismatch")
             return
         for msg in tool_messages(result):
             if msg.tool_call_id != call_id or msg.name not in (None, "read_file"):
+                if batch and msg.id in self.pending:
+                    self._reject(msg.id, "scope_mismatch")
                 continue
             try:
                 self._observe_message(msg, incarnation, window)
@@ -179,6 +207,22 @@ class Capture:
         if msg.status != "success" or status == "error":
             self._reject(msg.id, "tool_error")
             return
+        if isinstance(self.selection, Batch):
+            source, bounds = window
+            if bounds is None and status != "success":
+                self._reject(msg.id, "scope_mismatch")
+                return
+            mark = msg.additional_kwargs.get("deerflow_read_mark")
+            # Even an unreadably large result can supply evidence of a revision conflict.
+            if isinstance(mark, dict) and (
+                "path" in mark and mark["path"] != source.path or "hash" in mark and mark["hash"] != source.digest
+            ):
+                self.incarnation = incarnation
+                self._quarantine(source.id, msg.id)
+                return
+            if bounds is None:
+                self._reject(msg.id, "scope_mismatch")
+                return
         if status != "success":
             self._reject(msg.id, "partial_result" if status == "partial_success" else "unknown_status")
             return
@@ -195,7 +239,26 @@ class Capture:
             self.conflicts.add(identity)
             self.reasons.add("identity_conflict")
 
+    def _quarantine(self, source_id, identity):
+        self.quarantined.add(source_id)
+        self.reasons.add("revision_conflict")
+        for key, item in tuple(self.pending.items()):
+            if item.read.source_id == source_id:
+                self.pending.pop(key)
+                self.conflicts.add(key)
+        if identity in self.pending:
+            self._reject(identity, "identity_conflict")
+
     def enqueue(self, identity, observed):
+        if observed.read:
+            read = observed.read
+            if read.result.reason == "revision_conflict":
+                self._quarantine(read.source_id, identity)
+                return
+            if read.source_id in self.quarantined:
+                if identity in self.pending:
+                    self._reject(identity, "identity_conflict")
+                return
         if identity in self.conflicts:
             return
         old = self.pending.get(identity)
@@ -209,8 +272,24 @@ class Capture:
             self.reasons.add("truncated")
         if not observed.excerpts:
             self.reasons.add("no_match")
-        sizes = [len(t.encode()) for _, t in observed.excerpts]
-        sizes.extend(len(t.encode()) for item in self.pending.values() for _, t in item.excerpts)
+        if observed.read:
+            if observed.read.result.reason:
+                self.reasons.add(observed.read.result.reason)
+            # Multiple observations can support a single retained quote.
+            unique = {k: t for item in self.pending.values() for k, t in item.excerpts}
+            for k, text in observed.excerpts:
+                if unique.setdefault(k, text) != text:
+                    raise ValueError("Conflicting visible target")
+            passages = tuple((k, unique[k], start, end) for k, _, start, end in read.result.passages)
+            observed = replace(
+                observed,
+                excerpts=tuple((k, unique[k]) for k, _ in observed.excerpts),
+                read=replace(read, result=replace(read.result, passages=passages)),
+            )
+            sizes = [len(t.encode()) for t in unique.values()]
+        else:
+            sizes = [len(t.encode()) for _, t in observed.excerpts]
+            sizes.extend(len(t.encode()) for item in self.pending.values() for _, t in item.excerpts)
         if len(sizes) > MAX_FRAGMENTS or sum(sizes) > MAX_BYTES or max(sizes, default=0) > MAX_FRAGMENT_BYTES:
             raise OverflowError
         self.pending[identity] = observed
