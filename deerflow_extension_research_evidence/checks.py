@@ -10,7 +10,7 @@ from .arithmetic import Outcome, compute, unit, value
 from .bindings import candidates, eligible, locate
 from .claims import draft, norm, parse, scope_for
 
-RULES = "claims-v1"
+RULES = "claims-v2"
 INSTRUCTION = """For calculations include the exact report sentence in a Markdown table with columns
 Claim ID and text | Type | Scope | Source, locator and exact passage | Relation | Calculation | Excerpt check and evidence gap.
 Use "C1 · sentence", type calculation, scope "subject; metric; baseline period; current period; unit" using exact labels.
@@ -245,7 +245,7 @@ def evaluate(report, evidence, scope_key, sources, secret, live=None):
                         findings=list(result.findings),
                     )
                 )
-            reasons = {g for g in (gap, draft_gap, result.draft.reason, result.source.reason) if g}
+            reasons = {g for g in (occ.gap, gap, draft_gap, result.draft.reason, result.source.reason) if g}
             if any(link["quote_check"] == "quote_mismatch" for link in links):
                 reasons.add("quote_mismatch")
             record.update(

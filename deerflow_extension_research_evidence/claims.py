@@ -22,10 +22,11 @@ UNITS = r"(?:minutes?|seconds?|people|kilograms?|kg|min|ms|USD|分钟|小时|秒
 QUANTITY = re.compile(rf"(?<![A-Za-z\d.,+\-−])({NUMBER})\s*({UNITS})(?![A-Za-z])", re.I)
 RATE = re.compile(rf"(?<![A-Za-z\d.,+\-−])({NUMBER})\s*[%％]")
 DIRECTION = re.compile(
-    r"(减少了|下降|降低|减少|下跌|缩短|decreas(?:ed|e)|down|fell|reduced|reduction|drop(?:ped)?|下降了|增加|增长|上升|提高|increas(?:ed|e)|up|rose|grew)\s*(?:了|by)?\s*$",
+    r"(?<![a-z])(下降|降低|减少|下跌|缩短|降幅|decreas(?:ed|e)|down|fell|reduced|reduction|decline|drop(?:ped)?"
+    r"|增加|增长|上升|提高|增幅|increas(?:ed|e)|up|rose|grew|growth)\s*(?:了|为|by|of)?\s*$",
     re.I,
 )
-UP = {"增加", "增长", "上升", "提高", "increased", "increase", "up", "rose", "grew"}
+UP = {"增加", "增长", "上升", "提高", "increased", "increase", "up", "rose", "grew", "增幅", "growth"}
 
 
 def norm(text):
@@ -246,9 +247,48 @@ def _statement(text):
         return Statement("unsupported")
     if rates:
         result = rates[0]
-        return Statement(PERCENT, result[1], _direction(text[: result.start()]))
+        direction = _direction(text[: result.start()])
+        suffix = re.match(r"\s*(reduction|decrease|decline|drop|increase|growth)\b", text[result.end() :], re.I)
+        if suffix:
+            sign = 1 if suffix[1].casefold() in UP else -1
+            if direction and sign != direction:
+                return Statement(PERCENT, result[1], issue="direction_conflict")
+            direction = sign
+        return Statement(PERCENT, result[1], direction)
     result, direction = _difference(text)
     return Statement(DIFFERENCE, result[1], direction) if result else None
+
+
+def _ordered_quantities(text, matches, scope):
+    """Return baseline, current in role order. Never use the source values to break a tie."""
+    first, second = matches
+    before = [norm(text[: first.start()]), norm(text[first.end() : second.start()])]
+    after = [norm(text[first.end() : second.start()]), norm(text[second.end() :])]
+    baseline_positions = set()
+    for pos, prefix in enumerate(before):
+        if scope:
+            for role, label in enumerate((scope.before, scope.after)):
+                period = re.escape(label)
+                prior = re.search(rf"{period}\s*(?:的|为|是|[:：=]|was|is)?\s*$", prefix)
+                following = re.match(rf"(?:in\s+)?{period}(?=$|[ ,，。])", after[pos])
+                if prior or following:
+                    baseline_positions.add(pos if role == 0 else 1 - pos)
+                if prior:
+                    prefix = prefix[: prior.start()].rstrip()
+        else:
+            # An unlinked weekly sentence can still be checked internally.
+            prefix = re.sub(r"第[0-9]+周的$", "", prefix).rstrip()
+        marker = re.search(
+            r"(\bfrom\b|\bbaseline\b|\bto\b|\bcurrent\b|基准|本期|从|由|至|到|→|->)\s*(?:[:：=]|was|is|为)?$", prefix
+        )
+        if marker:
+            baseline = marker[1] in {"from", "baseline", "基准", "从", "由"}
+            baseline_positions.add(pos if baseline else 1 - pos)
+    if not baseline_positions:
+        return [], "ambiguous_inputs"
+    if len(baseline_positions) != 1:
+        return [], "period_conflict"
+    return matches if 0 in baseline_positions else matches[::-1], ""
 
 
 def draft(occurrence, scope):
@@ -294,14 +334,16 @@ def draft(occurrence, scope):
     elif len(arrows) > 1:
         reason = "ambiguous_inputs"
     elif len(matches) == 2:
-        for i, m in enumerate(matches):
+        ordered, gap = _ordered_quantities(text, matches, scope)
+        reason = gap or reason
+        for i, m in enumerate(ordered):
             slots[i] = (m[1], m[2])
             offsets[("baseline", "current")[i]] = [occurrence.span[0] + m.start(1), occurrence.span[0] + m.end(1)]
     elif len(matches) > 2:
         reason = "ambiguous_inputs"
     elif matches:
         reason = "missing_operand"
-    if scope:
+    if scope and len(matches) != 2:
         periods = (scope.before, scope.after)
         if all(p in norm(text) for p in periods) and norm(text).find(periods[0]) > norm(text).find(periods[1]):
             reason = "period_conflict"

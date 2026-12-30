@@ -413,3 +413,38 @@ def test_cannot_compare_minutes_and_kilograms():
         )
     )["records"]
     assert "unit_conflict" in r["gaps"] and not r["findings"]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "fell to 8 minutes from 10 minutes, down 20%",
+        "decreased from 10 minutes to 8 minutes, a reduction of 20%",
+        "fell to 8 minutes, down from 10 minutes, a decrease of 20%",
+        "went from 10 minutes to 8 minutes, a 20% reduction",
+        "was 8 minutes after, compared with 10 minutes before, a decline of 20%",
+        "fell to 8 minutes from 10 minutes, a reduction of 2 minutes",
+    ],
+)
+def test_roles_and_declines_use_the_report_wording(phrase):
+    text = "For Team A, the mean build duration was 10 minutes in the week before the AI coding tool was introduced and 8 minutes in the following week."
+    data = evidence((text, [{"kind": "text", "line": 1}]))
+    sentence = f"Team A mean build duration {phrase}."
+    md = report(sentence, metric="Team A; mean build duration; before; after; minutes", locator="S1 line 1")
+    [result] = run(md, data)["records"]
+    assert not result["gaps"] and not result["findings"]
+    assert result["draft_arithmetic"] == result["source_arithmetic"] == "match"
+    assert result["operand_comparison"] == {"baseline": "match", "current": "match"}
+    assert md[slice(*result["inputs"]["baseline"])] == "10"
+    assert md[slice(*result["inputs"]["current"])] == "8"
+
+
+def test_role_resolution_never_uses_the_source_to_pick_an_order():
+    sentence = "甲组平均响应时间第2周为6分钟，第1周为10分钟，下降40%。"
+    [record] = run(report(sentence))["records"]
+    assert record["draft_arithmetic"] == "match" and "current_miscopied" in record["findings"]
+    assert sentence[slice(*record["inputs"]["current"])] == "6"
+    for body in ("8分钟、10分钟，下降20%。", "由第2周的8分钟降至第1周的10分钟，下降20%。"):
+        [r] = run(report("甲组平均响应时间" + body))["records"]
+        assert r["draft_arithmetic"] == "not_checkable" and not r["findings"]
+        assert set(r["gaps"]) & {"ambiguous_inputs", "period_conflict"}
