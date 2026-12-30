@@ -280,12 +280,14 @@ class Store:
                                 hashlib.sha256(text.encode()).hexdigest(),
                             ),
                         )
-                if covered == set(capture.selection.selected) and not reasons:
-                    status = "complete"
+                if covered == set(capture.selection.selected):
+                    # Incidental reads cannot leave a selected passage missing. Keep
+                    # integrity and collector failures such as conflicting identities.
+                    reasons -= {"no_match", "truncated", "tool_error", "partial_result", "unknown_status"}
+                    status = "partial" if reasons else "complete"
                 elif covered:
                     status = "partial"
-                    if covered != set(capture.selection.selected):
-                        reasons.add("missing_selection")
+                    reasons.add("missing_selection")
                 elif "identity_conflict" in reasons:
                     status = "conflict"
                 elif "over_budget" in reasons:

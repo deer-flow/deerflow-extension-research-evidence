@@ -167,8 +167,7 @@ class ResearchService:
         if entry.cancelled:
             self.remove(entry)
             return
-        cap = entry.capture
-        if cap and cap.info.run_id != entry.ack:
+        if entry.capture and entry.capture.info.run_id != entry.ack:
             await self._finish(entry, "unknown", "conflict", {"identity_conflict"})
             return
         if now < entry.next_check:
@@ -182,15 +181,19 @@ class ResearchService:
             return
         if run.status not in TERMINAL:
             return
-        if not entry.stopped and not entry.terminal_seen:
-            # Run status is committed before stop callbacks. Allow the callback to arrive.
+        # Both lifecycle callbacks can run while the status read is in flight.
+        cap = entry.capture
+        clean_run = run.status == "success" and not run.stop_reason
+        if not entry.stopped and (not entry.terminal_seen or (cap is not None and clean_run)):
+            # Finalization can span many polls. A bound capture waits for on_task_stop
+            # until the admission deadline, even after the run reports success.
             entry.terminal_seen = True
             return
         detail = entry.stopped.stop if entry.stopped else None
         reasons = set(cap.reasons) if cap and entry.stopped else set()
         if cap and detail and not cap.incarnation:
             reasons.add("identity_gap")
-        if run.status != "success" or run.stop_reason:
+        if not clean_run:
             reasons.add("unclean_stop")
             status = {"waiting_for_input": "paused", "interrupted": "interrupted"}.get(run.status, "failed")
             await self._finish(entry, run.status, status, reasons)

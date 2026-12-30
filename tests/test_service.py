@@ -154,6 +154,44 @@ async def test_both_ack_orders_and_duplicate_stop(host, delayed):
     host.runs.validate_artifact_source.assert_awaited_once_with(thread_id="thread", run_id="run", idempotency_key=key)
 
 
+async def test_terminal_polls_wait_for_persisted_stop(host):
+    view = await host.start()
+    cap = await host.bind()
+    VisibleObserver.observe(request_for(host.task), result())
+    entry = host.service.active["thread"]
+    host.runs.get.return_value = replace(RUN, status="success")
+    # Force successive poll intervals without waiting for the wall clock.
+    for _ in range(3):
+        entry.next_check = 0
+        await host.service.reconcile(entry)
+        assert host.service.active.get("thread") is entry and cap.pending
+        assert host.rows("SELECT capture_status FROM studies") == [("pending",)]
+        assert not host.rows("SELECT * FROM fragments")
+    host.runs.get_state.assert_not_awaited()
+    await host.stop()
+    final = await host.finished(view)
+    assert final["capture_status"] == "complete" and final["covered_count"] == 1
+    assert host.rows("SELECT selector FROM fragments") == [("q1",)]
+
+
+async def test_lead_finishes_during_status_read(host):
+    view = await host.start()
+
+    async def status(**kwargs):
+        host.runs.get.side_effect = None
+        await host.bind()
+        VisibleObserver.observe(request_for(host.task), result())
+        await host.stop()
+        return host.runs.get.return_value
+
+    host.runs.get.side_effect = status
+    entry = host.service.active["thread"]
+    entry.next_check = 0
+    await host.service.reconcile(entry)
+    final = await host.finished(view)
+    assert final["capture_status"] == "complete" and final["covered_count"] == 1
+
+
 async def test_no_capture_on_unrelated_callbacks(host):
     await host.start()
     for info in [
@@ -209,6 +247,38 @@ async def test_ambiguous_start_never_reissues(host):
     assert view["reason_codes"] == ["admission_unknown"]
     assert await host.start() == view
     host.runs.start.assert_awaited_once()
+
+
+@pytest.mark.parametrize("extra", ["unselected", "tool-error", "truncated", "partial-result", "unknown-status"])
+async def test_incidental_reads_do_not_downgrade_full_coverage(host, extra):
+    view = await host.actions.start_study(PAYLOAD | {"selected": ["q1", "q2"]}, host.ctx)
+    await host.bind()
+    req = request_for(host.task)
+    for start in (1, 3, 5):
+        req.tool_call["args"].update(start_line=start, end_line=start + 1)
+        msg = result(str(start), text="\n".join(LINES[start - 1 : start + 1]))
+        if start == 3 and extra == "truncated":
+            msg.content = LINES[3]
+            msg.additional_kwargs["deerflow_tool_transforms"] = [{"kind": "truncated"}]
+        if start == 5:
+            if extra == "truncated":
+                break
+            if extra == "tool-error":
+                msg.status = "error"
+            elif extra == "partial-result":
+                msg.additional_kwargs["deerflow_tool_meta"]["status"] = "partial_success"
+            elif extra == "unknown-status":
+                msg.additional_kwargs.clear()
+        VisibleObserver.observe(req, msg)
+    await host.stop()
+    final = await host.finished(view)
+    assert final["capture_status"] == "complete" and final["reason_codes"] == []
+    assert final["covered_count"] == final["selected_count"] == 2
+    assert host.rows("SELECT selector FROM fragments ORDER BY ordinal") == [("q1",), ("q2",)]
+    if extra == "unselected":
+        assert host.rows("SELECT status FROM observations WHERE message='5'") == [("no_match",)]
+    if extra == "truncated":
+        assert host.rows("SELECT status FROM observations WHERE message='3'") == [("truncated",)]
 
 
 async def test_conflicting_replay_quarantines_only_the_conflict(host):
@@ -439,7 +509,12 @@ async def test_expired_active_queue_does_not_reopen_on_stop(host):
     view = await host.start()
     cap = await host.bind()
     VisibleObserver.observe(request_for(host.task), result())
-    host.service.active["thread"].deadline = 0
+    entry = host.service.active["thread"]
+    host.runs.get.return_value = replace(RUN, status="success")
+    entry.next_check = 0
+    await host.service.reconcile(entry)
+    assert cap.pending and entry.terminal_seen
+    entry.deadline = 0
     host.service.wake.set()
     final = await host.finished(view)
     assert final["capture_status"] == "over_budget" and not cap.pending
