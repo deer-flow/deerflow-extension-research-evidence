@@ -1,2 +1,5 @@
 # deerflow-extension-research-evidence
-An opt-in DeerFlow extension that connects report claims to authorized passages from uploads and private knowledge sources and checks calculations against those passages.
+
+A DeerFlow extension starter. Implement contributions in `deerflow_extension_research_evidence:install`.
+
+Run `python -m pytest tests -q` in a DeerFlow test environment with this checkout on the Python path.
