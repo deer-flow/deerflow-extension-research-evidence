@@ -54,6 +54,7 @@ class Reader(ScriptedModel):
     mode: str
     owner: str
     paths: list[str] = []
+    answer: str = "Draft says 10 to 6, down 40%."
 
     def _generate(self, messages, *args, **kwargs):
         if self.mode == "browser" and self.reads == 2:
@@ -81,7 +82,7 @@ class Reader(ScriptedModel):
                 extra = call("read_file", path=self.paths[0], start_line=7, end_line=7)
                 extra.tool_calls[0]["id"] = "appended"
                 reads.append(extra)
-            self.responses = reads + [AIMessage(content="Draft says 10 to 6, down 40%.")]
+            self.responses = reads + [AIMessage(content=self.answer)]
         elif self.mode == "appended" and self.reads == 1:
             [(thread,)] = rows("SELECT thread FROM studies WHERE capture_status='pending'")
             target = get_paths().sandbox_uploads_dir(thread, user_id=self.owner) / Path(self.paths[0]).name
@@ -135,6 +136,11 @@ def normal_upload(client):
 def exercise(client, mode):
     owner = login(client, OWNER, register=True)
     [plugin] = [p for p in client.get("/api/plugins").json() if p["namespace"] == "research-evidence"]
+    if mode == "claims":
+        from gateway_b3 import check_claims
+
+        check_claims(client, owner, plugin, Reader, transfer, WEEKLY, ROW)
+        return
     assert plugin["settings"]["controlled_uploads"] and len(plugin["backend_actions"]) == 9
     assert not plugin["model_tools"]
     raw = WEEKLY.encode()

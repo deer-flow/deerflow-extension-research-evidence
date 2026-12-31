@@ -6,10 +6,14 @@ from uuid import uuid4
 
 from deerflow_extension_api import AgentRunError
 
+from . import reports
+from .checks import INSTRUCTION
 from .selection import FIXTURE, PASSAGES, SOURCE, SOURCE_DIGEST, Selection
 from .service import TERMINAL, Admission
 from .sources import identifier, require
 from .store import unavailable
+
+WAIT_SECONDS = 8
 
 
 class Actions:
@@ -46,6 +50,7 @@ class Actions:
     async def delete_excerpts(self, payload, ctx):
         owner, _ = self.session(ctx, local=True)
         view = await self.store.call(self.store.delete_excerpts, owner, self._study(payload))
+        self.service.forget_live(view["study_id"])
         return self._local_view(view)
 
     @staticmethod
@@ -66,6 +71,18 @@ class Actions:
         if view["run_id"]:
             try:
                 view["run_status"] = await self._status(runs, view)
+                if view.get("check_status") in ("completed", "partial"):
+                    head = None
+                    try:
+                        async with asyncio.timeout(2):
+                            state = await runs.get_state(thread_id=view["thread_id"])
+                        if view["run_status"] == "success":
+                            head = reports.checkpoint(state)
+                    except reports.Unconfirmed:
+                        pass
+                    view = await self.store.call(self.store.checked_view, owner, view["study_id"], head)
+                    if view.get("check_status") == "stale":
+                        self.service.forget_live(view["study_id"])
             except AgentRunError as error:
                 if error.status_code in (408, 429) or error.status_code >= 500:
                     raise
@@ -83,6 +100,7 @@ class Actions:
         owner, runs = self.session(ctx, local=True)
         # The writer checks ownership, seals capture and returns the latest binding atomically.
         view = await self.store.call(self.store.cancel, owner, self._study(payload))
+        self.service.forget_live(view["study_id"])
         entry = self.service.active.get(view["thread_id"])
         if entry and entry.study != view["study_id"]:
             entry = None
@@ -127,6 +145,56 @@ class Actions:
             raise AgentRunError(403, "Controlled uploads disabled")
         return self.service.uploads, owner
 
+    async def wait_for_checks(self, payload, ctx):
+        """Only a pre-stop subscription can collect a result across polling timeouts."""
+        _, owner = self._uploads(ctx)
+        require(set(payload) == {"study_id", "request_id"})
+        study = identifier(payload["study_id"])
+        original = identifier(payload["request_id"])
+        ref = {"study_id": study}
+        view = await self.get_study(ref, ctx)
+        if not self.service.claim_checks or ctx.settings.get("claim_checks") is not True:
+            return view
+        entry = self.service.active.get(view["thread_id"])
+        if entry and entry.study == study:
+            if not entry.check or not entry.ack or entry.cancelled:
+                return view
+            if entry.selection.owner != owner or entry.request_id != original:
+                return view
+            if entry.listener is None:
+                if entry.stopped:
+                    return view
+                entry.listener = asyncio.Event()
+            try:
+                async with asyncio.timeout(WAIT_SECONDS):
+                    await entry.listener.wait()
+            except TimeoutError:
+                return view
+            view = await self.get_study(ref, ctx)
+        if view.get("check_status") in ("completed", "partial"):
+            live = self.service.take_live(study, owner, original)
+            if live:
+                view["live_checks"] = live
+        return view
+
+    async def _review(self, action, payload, ctx):
+        _, owner = self._uploads(ctx)
+        if not self.service.claim_checks or ctx.settings.get("claim_checks") is not True:
+            raise AgentRunError(403, "Claim checks disabled")
+        return await self.store.call(self.store.review, owner, action, payload)
+
+    async def begin_practice(self, payload, ctx):
+        return await self._review("begin", payload, ctx)
+
+    async def get_check_candidates(self, payload, ctx):
+        return await self._review("read", payload, ctx)
+
+    async def resolve_operand(self, payload, ctx):
+        return await self._review("resolve", payload, ctx)
+
+    async def revoke_practice(self, payload, ctx):
+        return await self._review("revoke", payload, ctx)
+
     async def begin_upload(self, payload, ctx):
         uploads, owner = self._uploads(ctx)
         return uploads.begin(owner, payload)
@@ -151,9 +219,16 @@ class Actions:
         require(
             payload.get("opt_in") is True and isinstance(question, str) and question.strip() and len(question) <= 4000
         )
+        check = False
         batch = batch_id = None
         if "batch_id" in payload:
-            require(set(payload) == {"request_id", "opt_in", "question", "batch_id"})
+            check = payload.get("claim_checks", False)
+            require(
+                type(check) is bool
+                and set(payload) - {"claim_checks"} == {"request_id", "opt_in", "question", "batch_id"}
+            )
+            if check and (not self.service.claim_checks or ctx.settings.get("claim_checks") is not True):
+                raise AgentRunError(403, "Claim checks disabled")
             uploads, _ = self._uploads(ctx)
             batch_id = identifier(payload["batch_id"])
             uploads.expire()
@@ -193,6 +268,7 @@ class Actions:
                 selected,
                 batch_id,
                 batch.digest if batch else None,
+                check,
             )
         except (Exception, asyncio.CancelledError) as error:
             if batch:
@@ -246,13 +322,15 @@ class Actions:
                 return await self.store.call(self.store.read, owner, study)
             if thread in self.service.active:
                 raise AgentRunError(429, "Study capacity reached")
-            entry = Admission(study, thread, key, runs, selection)
+            entry = Admission(study, thread, key, runs, selection, check=check, request_id=request if check else None)
             self.service.active[thread] = entry
             current = await self.store.call(self.store.read, owner, study)
             if entry.cancelled or current["capture_status"] != "pending":
                 self.service.remove(entry)
                 return current
             prompt = f"{question}\n\n{hint}"
+            if check:
+                prompt += "\n\n" + INSTRUCTION
             run = await runs.start(
                 thread_id=thread,
                 input={"messages": [{"role": "user", "content": prompt}]},
@@ -283,6 +361,8 @@ class Actions:
             if isinstance(error, asyncio.CancelledError):
                 raise
         view = await self.store.call(self.store.read, owner, study)
+        if view.get("check_status") in ("completed", "partial"):
+            return await self.get_study({"study_id": study}, ctx)
         if entry and entry.ack and (entry.cancelled or view["capture_status"] == "cancelled"):
             self.service.remove(entry)
             if not entry.cancel_sent:

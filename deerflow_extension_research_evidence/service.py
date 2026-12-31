@@ -14,13 +14,23 @@ from deerflow_extension_api import (
     TaskInfo,
 )
 
+from . import checks, reports
 from .observer import Capture, VisibleObserver
 from .selection import Selection
 from .sources import Batch, Uploads
 from .store import Store
 
 LIFETIME = 300
+LIVE_GRACE = 5
 TERMINAL = {"success", "error", "interrupted", "timeout", "waiting_for_input"}
+
+
+@dataclass
+class Delivery:
+    owner: str
+    request_id: str
+    comparisons: list
+    expiry: asyncio.TimerHandle
 
 
 @dataclass
@@ -31,6 +41,9 @@ class Admission:
     runs: AgentRuns
     selection: Selection | Batch
     deadline: float = field(default_factory=lambda: time.monotonic() + LIFETIME)
+    check: bool = False
+    request_id: str | None = None
+    listener: asyncio.Event | None = None
     ack: str | None = None
     capture: Capture | None = None
     stopped: TaskInfo | None = None
@@ -42,15 +55,21 @@ class Admission:
     terminal_seen: bool = False
 
     def discard(self):
+        if self.listener:
+            self.listener.set()
+        self.listener = None
         if self.capture:
             self.capture.seal(discard=True)
 
 
 class ResearchService:
-    def __init__(self, directory, *, controlled_uploads=False):
+    def __init__(self, directory, *, controlled_uploads=False, claim_checks=False):
+        self.claim_checks = controlled_uploads and claim_checks
+        self.reader = None
         self.uploads = Uploads() if controlled_uploads else None
         self.store = Store(directory)
         self.active: dict[str, Admission] = {}
+        self.deliveries: dict[str, Delivery] = {}
         self.ready = False
         self.wake = asyncio.Event()
 
@@ -60,6 +79,8 @@ class ResearchService:
         except Exception:
             self.store.writer.shutdown(wait=False)
             raise
+        if self.claim_checks:
+            self.reader = getattr(deps, "run_evidence_reader", None)
         self.ready = True
         self.worker = asyncio.create_task(self._drain(), name="research-evidence")
 
@@ -77,6 +98,8 @@ class ResearchService:
             for entry in self.active.values():
                 entry.discard()
             self.active.clear()
+            for study in tuple(self.deliveries):
+                self.forget_live(study)
             if self.uploads:
                 for batch in tuple(self.uploads.batches.values()):
                     self.uploads.release(batch)
@@ -139,11 +162,66 @@ class ResearchService:
         entry.next_check = 0
         self.wake.set()
 
-    async def _finish(self, entry, run_status, status, reasons, capture=None):
+    async def _finish(self, entry, run_status, status, reasons, capture=None, state=None):
         evidence = await self.store.call(self.store.finish, entry.study, run_status, status, reasons, capture)
-        self.remove(entry)
-        # Reserved for B3 in the same authorized finalization. Never cache for replay.
-        return evidence
+        try:
+            if entry.check and evidence is not None:
+                await self._check_report(entry, state, evidence)
+        finally:
+            self.remove(entry)
+
+    async def _check_report(self, entry, state, evidence):
+        # The upload is already committed. Never turn a reporting failure into
+        # a B2 rollback and never re-open stored excerpts for a retry.
+        try:
+            batch = entry.selection
+            cap = entry.capture
+            scope = (batch.owner, entry.study, entry.thread, cap.incarnation, entry.ack, cap.info.task_id)
+            sources = {s.id: s.digest for s in batch.sources}
+            async with asyncio.timeout(8):
+                report = await reports.read_report(self.reader, entry.runs, entry.thread, entry.ack, state)
+                live = [] if entry.listener else None
+                result = await asyncio.to_thread(
+                    checks.evaluate, report, evidence, scope, sources, self.store.secret, live
+                )
+                if entry.cancelled:
+                    return
+                run = await entry.runs.get(thread_id=entry.thread, run_id=entry.ack)
+                latest = await entry.runs.get_state(thread_id=entry.thread)
+                if (
+                    (run.thread_id, run.run_id) != (entry.thread, entry.ack)
+                    or run.status != "success"
+                    or run.stop_reason is not None
+                    or (report.checkpoint, report.message, report.digest) != reports.checkpoint(latest)
+                ):
+                    raise reports.Unconfirmed("report_changed")
+            saved = await self.store.call(self.store.save_check, scope, sources, entry.deadline, report, result)
+            if saved and live and entry.listener and not entry.cancelled:
+                # Keep only the projection. The admission and capture are discarded immediately.
+                expiry = asyncio.get_running_loop().call_later(LIVE_GRACE, self.forget_live, entry.study)
+                self.deliveries[entry.study] = Delivery(batch.owner, entry.request_id, live, expiry)
+            return
+        except reports.Unconfirmed as exc:
+            reason = str(exc)
+        except AgentRunError:
+            reason = "authority_lost"
+        except (OverflowError, TimeoutError):
+            reason = "over_budget"
+        except Exception:
+            reason = "check_failed"
+        await self.store.call(self.store.block_check, entry.study, reason, reason == "check_failed")
+
+    def forget_live(self, study):
+        delivery = self.deliveries.pop(study, None)
+        if delivery:
+            delivery.expiry.cancel()
+
+    def take_live(self, study, owner, request_id):
+        delivery = self.deliveries.get(study)
+        if delivery and (delivery.owner, delivery.request_id) == (owner, request_id):
+            self.forget_live(study)
+            if asyncio.get_running_loop().time() < delivery.expiry.when():
+                return delivery.comparisons
 
     def release_upload(self, entry):
         if self.uploads and isinstance(entry.selection, Batch):
@@ -231,7 +309,7 @@ class ResearchService:
             elif state.get("next") != [] or not state.get("checkpoint_id"):
                 await self._finish(entry, run.status, "incomplete", reasons | {"unconfirmed_checkpoint"})
             else:
-                return await self._finish(entry, run.status, "complete", reasons, cap)
+                return await self._finish(entry, run.status, "complete", reasons, cap, state)
 
     async def _process(self, entry):
         try:
@@ -247,6 +325,11 @@ class ResearchService:
             await self.store.call(self.store.finish, entry.study, "unknown", "failed", {reason})
 
     async def _drain(self):
+        async with asyncio.TaskGroup() as group:
+            await self._poll(group)
+
+    async def _poll(self, group):
+        pending = {}
         next_cleanup = time.monotonic() + 60
         while True:
             with suppress(TimeoutError):
@@ -254,7 +337,12 @@ class ResearchService:
             self.wake.clear()
             if self.uploads:
                 self.uploads.expire()
-            await asyncio.gather(*(self._process(item) for item in tuple(self.active.values())))
+            # One reconciliation per study at a time. A slow reader cannot stall other admissions.
+            for entry in tuple(self.active.values()):
+                if entry.study not in pending:
+                    task = group.create_task(self._process(entry))
+                    pending[entry.study] = task
+                    task.add_done_callback(lambda _, study=entry.study: pending.pop(study))
             if time.monotonic() >= next_cleanup:
                 with suppress(Exception):
                     await self.store.call(self.store.expire)

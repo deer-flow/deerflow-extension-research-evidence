@@ -39,7 +39,7 @@ def test_operator_enable_registers_only_session_actions(tmp_path):
         "list_studies",
         "delete_excerpts",
     }
-    assert set(plugin.frontend.files) == {"index.mjs", "study.css", "uploads.mjs"}
+    assert set(plugin.frontend.files) == {"index.mjs", "study.css", "uploads.mjs", "checks.mjs"}
     assert not list(tmp_path.iterdir())
 
 

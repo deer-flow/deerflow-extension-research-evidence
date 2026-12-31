@@ -1,3 +1,4 @@
+import { showChecks, practice } from "./checks.mjs";
 import { uploads } from "./uploads.mjs";
 
 const surface = {
@@ -21,6 +22,7 @@ export default {
 
 function mount(root, context) {
   const allowUploads = context.settings?.controlled_uploads === true;
+  const allowChecks = allowUploads && context.settings?.claim_checks === true;
   const zh = context.locale.startsWith("zh");
   const t = (en, cn) => (zh ? cn : en);
   const css = document.createElement("link");
@@ -29,7 +31,7 @@ function mount(root, context) {
   const panel = document.createElement("section");
   // All markup is local. Render actions and user values only through DOM properties.
   panel.innerHTML = `
-    <header><span>${allowUploads ? "B2" : "B1"} · ${t("Synthetic sample", "合成样例")}</span>
+    <header><span>${allowChecks ? "B3" : allowUploads ? "B2" : "B1"} · ${t("Synthetic sample", "合成样例")}</span>
     <h1>${t("Research evidence", "研究证据")}</h1>
     <p>${t(
       "Use only public synthetic material. Shared chats can include omitted text. Do not enter private information.",
@@ -50,6 +52,7 @@ function mount(root, context) {
         <input id="files" type="file" accept=".md,.txt" multiple aria-label="${t("Files", "文件")}">
         <div id="slots"></div>
         <small>${t("Select at least one target per file. Up to 64 passages including headers, 2 KiB each, 64 KiB total.", "每份至少选择一项。含表头在内最多 64 个片段，每段 2 KiB，总计 64 KiB。")}</small>
+        <label id="check-choice" hidden><input id="check-claims" type="checkbox"> ${t("Check numerical claims in the final answer", "核验最终答复中的数值论点")}</label>
         <p id="upload-note" role="status"></p>
       </fieldset>
       <button type="button" id="abort-upload" hidden>${t("Stop upload", "停止上传")}</button>
@@ -72,7 +75,8 @@ function mount(root, context) {
     <aside hidden><h2>${t("Capture coverage", "采集覆盖情况")}</h2>
       <output aria-live="polite"></output><small id="details"></small><p id="reason"></p>
       <small id="expiry"></small>
-      <small>${t("Passage capture only. Claims are unverified.", "仅记录可见片段，尚未核验报告主张。")}</small>
+      <div id="checks" aria-live="polite"></div>
+      <small id="capture-note">${t("Passage capture only. Claims are unverified.", "仅记录可见片段，尚未核验报告主张。")}</small>
       <button id="open" hidden>${t("Open conversation", "查看会话")}</button>
       <button id="cancel" hidden>${t("Cancel research", "取消研究")}</button>
       <button id="delete" hidden>${t("Delete excerpts", "删除片段")}</button>
@@ -83,19 +87,25 @@ function mount(root, context) {
       </div>
       <button id="refresh" hidden>${t("Refresh status", "刷新状态")}</button>
     </aside>
-    <p role="alert"></p>`;
+    <p role="alert"></p><details id="practice" hidden></details>`;
   root.append(css, panel);
   const get = (s) => panel.querySelector(s);
   const form = get("form");
   let study,
     request,
+    liveRequest,
     timer,
+    liveTimer,
     busy = false,
     disposed = false,
     listRevision = 0,
     revision = 0;
   const live = () => !disposed && !context.signal.aborted;
   get("#upload-choice").hidden = !allowUploads;
+  get("#check-choice").hidden = !allowChecks;
+  const closePractice = allowChecks
+    ? practice(get("#practice"), context, t, live)
+    : null;
   const upload = allowUploads
     ? uploads(panel, context, t, live, () => {
         request = undefined;
@@ -201,6 +211,7 @@ function mount(root, context) {
         const item = items.find((value) => value.study_id === recent.value);
         if (!item) return;
         // Local owner controls remain usable if the host thread has disappeared.
+        liveRequest = undefined;
         show(item);
         refresh();
       };
@@ -210,9 +221,19 @@ function mount(root, context) {
     }
   }
   function show(data) {
-    study = data;
+    const { live_checks, ...metadata } = data;
+    study = metadata;
     const status = labels[data.capture_status] || data.capture_status;
-    const running = data.capture_status === "pending";
+    const running =
+      data.capture_status === "pending" || data.check_status === "pending";
+    get("#capture-note").hidden = !!data.check_status;
+    clearTimeout(liveTimer);
+    showChecks(get("#checks"), data, t);
+    if (live_checks)
+      liveTimer = setTimeout(
+        () => showChecks(get("#checks"), metadata, t),
+        Math.max(0, Math.min(60000, data.expires_at * 1000 - Date.now())),
+      );
     const retry =
       data.capture_status === "cancelled" && data.host_cancel !== "stopped";
     get("aside").hidden = false;
@@ -246,9 +267,9 @@ function mount(root, context) {
     get("#cancel").textContent = retry
       ? t("Retry stopping run", "重试停止运行")
       : t("Cancel research", "取消研究");
-    get("#delete").hidden = !["complete", "partial"].includes(
-      data.capture_status,
-    );
+    get("#delete").hidden =
+      !["complete", "partial"].includes(data.capture_status) &&
+      !(data.check_status && data.capture_status !== "pending");
     get("#confirm").hidden = true;
     get("#refresh").hidden = !retry;
     busy = running;
@@ -267,14 +288,25 @@ function mount(root, context) {
       }
       const data = await context.callBackend(name, body);
       if (!live() || current !== revision) return;
-      const changed = study?.capture_status !== data.capture_status;
+      const changed =
+        study?.study_id !== data.study_id ||
+        study?.capture_status !== data.capture_status;
       show(data);
-      if (data.capture_status === "pending" || data.host_cancel === "requested")
-        timer = setTimeout(refresh, 1200);
-      if (changed || name !== "get_study") loadRecent();
+      if (
+        data.capture_status === "pending" ||
+        data.check_status === "pending" ||
+        data.host_cancel === "requested"
+      )
+        timer = setTimeout(
+          refresh,
+          name === "start_study" && body.claim_checks ? 0 : 1200,
+        );
+      if (changed) loadRecent();
       if (name === "start_study") {
+        liveRequest = body.claim_checks ? body.request_id : undefined;
         request = undefined;
         upload?.accepted();
+        get("#check-claims").checked = false;
         form.elements.opt.checked = false;
         update();
       }
@@ -285,8 +317,9 @@ function mount(root, context) {
         busy = false;
         loadRecent();
       }
-      if (name === "get_study" && study) {
+      if (["get_study", "wait_for_checks"].includes(name) && study) {
         get("#refresh").hidden = false;
+        get("#checks").replaceChildren();
         get("#open").hidden = true;
         get("[role=alert]").textContent = t(
           "Conversation details are unavailable. You can still manage your local capture.",
@@ -312,6 +345,13 @@ function mount(root, context) {
     }
   }
   function refresh() {
+    if (liveRequest && study.check_status === "pending") {
+      return action("wait_for_checks", {
+        study_id: study.study_id,
+        request_id: liveRequest,
+      });
+    }
+    liveRequest = undefined;
     return action("get_study", { study_id: study.study_id });
   }
   form.oninput = (event) => {
@@ -319,7 +359,11 @@ function mount(root, context) {
       update();
       return;
     }
-    if (event.target === form.elements.question) upload?.resetPending();
+    if (
+      event.target === form.elements.question ||
+      event.target === get("#check-claims")
+    )
+      upload?.resetPending();
     request = undefined;
     update();
   };
@@ -329,6 +373,9 @@ function mount(root, context) {
     busy = true;
     recent.disabled = true;
     study = undefined;
+    liveRequest = undefined;
+    clearTimeout(liveTimer);
+    get("#checks").replaceChildren();
     get("aside").hidden = true;
     update();
     request ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
@@ -339,6 +386,9 @@ function mount(root, context) {
       ...(upload?.active()
         ? {}
         : { fixture_id: "quarter-v1", selected: selected() }),
+      ...(allowChecks && upload?.active() && get("#check-claims").checked
+        ? { claim_checks: true }
+        : {}),
       opt_in: true,
       question: form.elements.question.value.trim(),
     });
@@ -373,6 +423,8 @@ function mount(root, context) {
   return {
     dispose() {
       disposed = true;
+      clearTimeout(liveTimer);
+      closePractice?.();
       upload?.clear();
       clearTimeout(timer);
       panel.remove();

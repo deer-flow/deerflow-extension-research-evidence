@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from deerflow_extension_api import AgentRunError
 
-from . import mapping
+from . import ledger, mapping, review
 from .selection import FIXTURE, PASSAGES, SOURCE_DIGEST
 from .sources import Batch
 
@@ -95,6 +95,7 @@ class Store:
             self._migrate()
             self.expire()
             with self.db:
+                ledger.start(self.db)
                 self.db.execute("""DELETE FROM study_sources WHERE study IN
                     (SELECT id FROM studies WHERE capture_status='pending')""")
                 self.db.execute("""INSERT OR IGNORE INTO gaps SELECT id,'restart_gap'
@@ -108,7 +109,7 @@ class Store:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 2:
+        if version > 3:
             raise ValueError("Unsupported ledger version")
         existing = {row["name"] for row in self.db.execute("PRAGMA table_info(studies)")}
         # Replace the parent only. Child constraints must continue to point at studies.
@@ -131,7 +132,15 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=OFF")
         try:
             with self.db:
-                self.db.executescript("BEGIN IMMEDIATE;" + migrate + SCHEMA + mapping.SCHEMA + "PRAGMA user_version=2;")
+                self.db.executescript(
+                    "BEGIN IMMEDIATE;"
+                    + migrate
+                    + SCHEMA
+                    + mapping.SCHEMA
+                    + ledger.SCHEMA
+                    + review.SCHEMA
+                    + "PRAGMA user_version=3;"
+                )
                 if self.db.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("Invalid ledger migration")
         finally:
@@ -146,6 +155,7 @@ class Store:
     def expire(self):
         with self.db:
             self.db.execute("DELETE FROM studies WHERE expires<=?", (time.time(),))
+            self.db.execute("DELETE FROM review_grants WHERE expires<=?", (time.time(),))
 
     def reap(self, active, lifetime):
         """Recover stale reservations even if the action's cleanup write failed."""
@@ -156,14 +166,24 @@ class Store:
         for (study,) in stale:
             if study not in active:
                 self.finish(study, "unknown", "incomplete", {"admission_unknown"})
+        # Capture committed but both the check and its failure write may have failed.
+        pending = self.db.execute(
+            """SELECT study FROM check_jobs JOIN studies ON id=study
+               WHERE status='pending' AND capture_status!='pending'"""
+        ).fetchall()
+        for (study,) in pending:
+            if study not in active:
+                self.block_check(study, "check_failed", failed=True)
 
-    def reserve(self, study, owner, request, question, selected, batch=None, digest=None):
+    def reserve(self, study, owner, request, question, selected, batch=None, digest=None, check=False):
         with self.db:
             old = self.db.execute("SELECT * FROM studies WHERE owner=? AND request=?", (owner, request)).fetchone()
             if batch:
                 if old:
                     digest = old["manifest_digest"]
                 payload = [batch, question, digest]
+                if check:
+                    payload.append("claim-checks")
             else:
                 payload = [FIXTURE, question, selected]
             fingerprint = hmac.new(self.secret, json.dumps(payload, ensure_ascii=False).encode(), "sha256").hexdigest()
@@ -200,7 +220,32 @@ class Store:
                     digest,
                 ),
             )
+            if check:
+                ledger.request(self.db, study)
             return study, key
+
+    def checked_view(self, owner, study, head):
+        with self.db:
+            # Never issue old check counts alongside a moved thread head.
+            row = self.db.execute(
+                """SELECT checkpoint,message,report_digest FROM check_jobs j
+                JOIN studies s ON s.id=j.study WHERE s.owner=? AND j.study=? AND j.status IN ('completed','partial')""",
+                (owner, study),
+            ).fetchone()
+            if row and tuple(row) != head:
+                self.db.execute(
+                    "UPDATE check_jobs SET status='stale',reason='report_changed',summary=NULL WHERE study=?", (study,)
+                )
+            return self.read(owner, study)
+
+    def review(self, owner, action, payload):
+        return review.handle(self.db, owner, action, payload)
+
+    def block_check(self, study, reason, failed=False):
+        ledger.block(self.db, study, reason, failed=failed)
+
+    def save_check(self, *args):
+        return ledger.commit(self.db, *args)
 
     def begin_import(self, study):
         """Persist the possibility of a host copy before each write, unless cancelled."""
@@ -266,6 +311,7 @@ class Store:
             extra = {"context_count": context, "revision_count": supported, "replay_status": "access_unverifiable"}
         return {
             **extra,
+            **ledger.summary(self.db, study),
             "study_id": study,
             "thread_id": row["thread"],
             "run_id": row["run"],
@@ -297,13 +343,15 @@ class Store:
             view = self.read(owner, study)
             if view["capture_status"] == "deleted":
                 return view
-            if delete_only and view["capture_status"] not in ("complete", "partial"):
+            retained = view["capture_status"] != "pending" and "check_status" in view
+            if delete_only and view["capture_status"] not in ("complete", "partial") and not retained:
                 raise AgentRunError(409, "No completed capture to delete")
             status = "deleted" if delete_only else "cancelled"
             self.db.execute(
                 "UPDATE studies SET cancelled=?,capture_status=? WHERE id=? AND owner=?",
                 (int(not delete_only), status, study, owner),
             )
+            self.db.execute("DELETE FROM check_jobs WHERE study=?", (study,))
             self.db.execute("DELETE FROM observations WHERE study=?", (study,))
             self.db.execute("DELETE FROM study_sources WHERE study=?", (study,))
             self.db.execute("DELETE FROM gaps WHERE study=?", (study,))
@@ -412,4 +460,9 @@ class Store:
                 "UPDATE studies SET run_status=?,capture_status=?,incarnation=? WHERE id=?",
                 (run_status, status, incarnation, study),
             )
+            if evidence is None:
+                self.db.execute(
+                    "UPDATE check_jobs SET status='blocked',reason='capture_unavailable' WHERE study=? AND status='pending'",
+                    (study,),
+                )
         return evidence

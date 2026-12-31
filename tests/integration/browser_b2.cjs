@@ -53,7 +53,22 @@ async function main() {
         },
       );
     }, config);
+    if (config.settings.claim_checks) {
+      await page.locator("#practice summary").click();
+      await page.locator("#begin-practice").click();
+      await expect(page.locator("#preview")).toContainText("-20%");
+      await page.locator("#resolve").click();
+      await expect(page.locator("#practice li")).toHaveCount(1);
+      await page.locator("#practice select").selectOption("weekly-b");
+      await expect(page.locator("#preview")).toContainText("-10%");
+      await page.locator("#resolve").click();
+      await expect(page.locator("#practice li")).toHaveCount(2);
+      await page.locator("#revoke").click();
+      await expect(page.locator("#practice")).toContainText("访问已撤销");
+    }
     await page.locator("#use-files").check();
+    if (config.settings.claim_checks)
+      await page.locator("#check-claims").check();
     // Compare a full control with a two-chunk upload beyond the full-read budget.
     await page.locator("#files").setInputFiles({
       name: "weekly.md",
@@ -79,6 +94,13 @@ async function main() {
       timeout: 30000,
     });
     await expect(page.locator("#details")).toContainText("版本依据充分 2 / 2");
+    if (config.settings.claim_checks) {
+      await expect(page.locator("#checks")).toContainText("本期值抄录不符", {
+        timeout: 15000,
+      });
+      await expect(page.locator("#check-claims")).not.toBeChecked();
+      return;
+    }
     await page.locator("#files").setInputFiles({
       name: "weekly.md",
       mimeType: "text/markdown",

@@ -11,7 +11,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 
 
-@pytest.mark.parametrize("mode", ["default", "disabled-mark", "forced", "external"])
+@pytest.mark.parametrize("mode", ["default", "disabled-mark", "forced", "external", "claims"])
 def test_controlled_uploads(tmp_path, mode):
     backend = Path(os.environ.get("DEERFLOW_BACKEND", Path(sys.prefix).parent)).resolve()
     cfg = yaml.safe_load((HERE / "config.yaml").read_text())
@@ -21,6 +21,8 @@ def test_controlled_uploads(tmp_path, mode):
         "controlled_uploads": True,
         "storage_dir": str(tmp_path / "private"),
     }
+    if mode == "claims":
+        cfg["plugins"][0]["config"]["claim_checks"] = True
     cfg["tools"] = cfg["tools"][:2]
     cfg["tool_groups"] = cfg["tool_groups"][:1]
     del cfg["knowledge_base"]
@@ -42,7 +44,7 @@ def test_controlled_uploads(tmp_path, mode):
         DEER_FLOW_CONFIG_PATH=str(config),
         DEER_FLOW_EXTENSIONS_CONFIG_PATH=str(settings),
     )
-    if mode == "default" and os.environ.get("B2_BROWSER"):
+    if mode in ("claims", "default") and os.environ.get("B2_BROWSER"):
         env.update(B2_BROWSER="1", NODE_PATH=os.environ["NODE_PATH"])
     proc = subprocess.run(
         [sys.executable, "-s", "-B", str(HERE / "gateway_b2.py"), mode],
