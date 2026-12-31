@@ -309,6 +309,9 @@ def _agree(body, cell):
     """Compare two renderings at shared precision. Never change the report's own precision."""
     if body.operation != cell.operation:
         return False
+    # Absolute differences are magnitudes. Only two explicit directions can disagree.
+    if body.operation == DIFFERENCE and body.direction * cell.direction < 0:
+        return False
     scale = 10 ** min(body.precision, cell.precision)
 
     def rounded(s):
@@ -317,7 +320,7 @@ def _agree(body, cell):
             return None
         if "direction_unconfirmed" in (body.issue, cell.issue):
             number = abs(number)
-        elif s.direction:
+        elif s.operation == PERCENT and s.direction:
             number = abs(number) * s.direction
         return round(number * scale)
 
@@ -401,9 +404,8 @@ def draft(occurrence, scope):
                 reason = "unit_conflict"
         else:
             result = None
-        if result:
+        if result and "claimed" not in offsets:
             offsets["claimed"] = [start + pos for pos in result.span(1)]
-            break
     if scope and any(label and unit(label) != scope.unit for label in (first[1], second[1])):
         reason = "unit_conflict"
     if any(QUALIFIER.match(text, m.end()) for m in QUANTITY.finditer(text)):

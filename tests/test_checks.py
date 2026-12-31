@@ -607,3 +607,36 @@ def test_table_agreement_uses_shared_precision_without_changing_the_report(body,
     assert ("table_body_conflict" in r["gaps"]) == conflict
     assert r["draft_arithmetic"] == "match" and not r["findings"]
     assert r["source_arithmetic"] == ("not_checkable" if conflict else "match")
+
+
+@pytest.mark.parametrize(
+    "cell,gap",
+    [
+        ("difference=2 minutes", ""),
+        ("difference=2.0 minutes", ""),
+        ("a reduction of 2 minutes", ""),
+        ("an increase of 2 minutes", "table_body_conflict"),
+        ("difference=3 minutes", "table_body_conflict"),
+        ("difference=-2 minutes", "table_body_conflict"),
+        ("difference=2 kilograms", "unit_conflict"),
+    ],
+)
+def test_absolute_difference_compares_magnitude_and_direction_separately(cell, gap):
+    text = "For Team A, the mean build duration was 10 minutes in the week before the AI coding tool was introduced and 8 minutes in the following week."
+    sentence = "Team A mean build duration decreased from 10 minutes to 8 minutes, a reduction of 2 minutes."
+    md = report(
+        sentence,
+        metric="Team A; mean build duration; before; after; minutes",
+        locator="S1 line 1",
+        calculation=f"baseline=10 minutes; current=8 minutes; {cell}",
+    )
+    live = []
+    [r] = run(md, evidence((text, [{"kind": "text", "line": 1}])), live)["records"]
+    assert not r["findings"]
+    if gap:
+        assert gap in r["gaps"] and r["source_arithmetic"] == "not_checkable" and not live
+    else:
+        assert not r["gaps"] and r["draft_arithmetic"] == r["source_arithmetic"] == "match"
+        assert r["operand_comparison"] == {"baseline": "match", "current": "match"}
+        assert (live[0]["draft"], live[0]["source"], live[0]["unit"]) == ("2", "2", "min")
+        assert r["inputs"]["claimed"][0] == sentence.index("2 minutes")
