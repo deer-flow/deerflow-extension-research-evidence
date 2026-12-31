@@ -1,5 +1,6 @@
 """Real logged-in Gateway, with only the model scripted. Never load B0 probes here."""
 
+import asyncio
 import json
 import os
 import time
@@ -37,6 +38,17 @@ def check_short_answer(client):
 def check_claims(client, owner, plugin, reader, transfer, weekly, row):
     assert plugin["settings"]["claim_checks"]
     check_short_answer(client)
+
+    class ForegroundReader(reader):
+        async def _agenerate(self, *args, **kwargs):
+            if self.reads == 1:
+                # Finish the scripted answer only after the real action has subscribed.
+                [(_, service)] = client.app.state.extensions.services
+                async with asyncio.timeout(5):
+                    while not any(entry.listener for entry in service.active.values()):
+                        await asyncio.sleep(0.01)
+            return await super()._agenerate(*args, **kwargs)
+
     for current, rate, expected in [
         (6, 40, {"current_miscopied", "source_disagrees"}),
         (8, 40, {"calculation_error", "source_disagrees"}),
@@ -58,10 +70,19 @@ def check_claims(client, owner, plugin, reader, transfer, weekly, row):
         if current == 6:
             wrong = report
         payload = transfer(client, [(weekly.encode(), [row, dict(row, line=6)])]) | {"claim_checks": True}
-        model = reader(responses=[], owner=owner, mode="default", answer=report)
+        model_type = ForegroundReader if current == 6 else reader
+        model = model_type(responses=[], owner=owner, mode="default", answer=report)
         with patch(MODEL, return_value=model):
             first = action(client, "start_study", payload)
             ref = {"study_id": first["study_id"]}
+            if current == 6:
+                body = ref | {"request_id": payload["request_id"]}
+                reply = action(client, "wait_for_checks", body)
+                a, b = reply["live_checks"]
+                assert a["occurrence"] != b["occurrence"]
+                for item in (a, b):
+                    assert (item["inputs"], item["draft"], item["source"]) == (["10", "8"], "-40", "-20")
+                assert "live_checks" not in action(client, "wait_for_checks", body)
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 result = action(client, "get_study", ref)
@@ -69,6 +90,7 @@ def check_claims(client, owner, plugin, reader, transfer, weekly, row):
                     break
                 time.sleep(0.05)
             assert result["check_status"] == "completed", result
+            assert "live_checks" not in result
             assert result["check_count"] == 2 and result["verification_status"] == "unverified"
             assert set(result["findings"]) == expected, result
             assert result["checks"]["semantic_review"] == {"unreviewed": 2}

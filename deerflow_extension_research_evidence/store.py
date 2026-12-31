@@ -166,6 +166,14 @@ class Store:
         for (study,) in stale:
             if study not in active:
                 self.finish(study, "unknown", "incomplete", {"admission_unknown"})
+        # Capture committed but both the check and its failure write may have failed.
+        pending = self.db.execute(
+            """SELECT study FROM check_jobs JOIN studies ON id=study
+               WHERE status='pending' AND capture_status!='pending'"""
+        ).fetchall()
+        for (study,) in pending:
+            if study not in active:
+                self.block_check(study, "check_failed", failed=True)
 
     def reserve(self, study, owner, request, question, selected, batch=None, digest=None, check=False):
         with self.db:
@@ -335,7 +343,8 @@ class Store:
             view = self.read(owner, study)
             if view["capture_status"] == "deleted":
                 return view
-            if delete_only and view["capture_status"] not in ("complete", "partial"):
+            retained = view["capture_status"] != "pending" and "check_status" in view
+            if delete_only and view["capture_status"] not in ("complete", "partial") and not retained:
                 raise AgentRunError(409, "No completed capture to delete")
             status = "deleted" if delete_only else "cancelled"
             self.db.execute(

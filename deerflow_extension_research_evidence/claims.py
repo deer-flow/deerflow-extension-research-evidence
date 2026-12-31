@@ -21,9 +21,14 @@ KINDS = {"观察": "observation", "计算": "calculation", "推断": "inference"
 UNITS = r"(?:minutes?|seconds?|people|kilograms?|kg|min|ms|USD|分钟|小时|秒|公斤|千克|元|美元|人|次|件)"
 QUANTITY = re.compile(rf"(?<![A-Za-z\d.,+\-−])({NUMBER})\s*({UNITS})(?![A-Za-z])", re.I)
 RATE = re.compile(rf"(?<![A-Za-z\d.,+\-−])({NUMBER})\s*[%％]")
+YEAR = r"[12][0-9]{3}"
+FIELD_END = r"\s*(?=$|[;；，]|,(?![0-9]))"
+QUALIFIER = re.compile(r"\s*(?:[/／*×÷+−]|-(?!>)|\bper\b|每)", re.I)
+FIELD_VALUE = re.compile(rf"\s*({NUMBER})\s*({UNITS})?{FIELD_END}", re.I)
 DIRECTION = re.compile(
     r"(?<![a-z])(下降|降低|减少|下跌|缩短|降幅|decreas(?:ed|e)|down|fell|reduced|reduction|decline|drop(?:ped)?"
-    r"|增加|增长|上升|提高|增幅|increas(?:ed|e)|up|rose|grew|growth)\s*(?:了|为|by|of)?\s*$",
+    r"|增加|增长|上升|提高|增幅|increas(?:ed|e)|up|rose|grew|growth)\s*(?:了|为|by|of)?\s*"
+    r"(?:approximately|about|约)?\s*$",
     re.I,
 )
 UP = {"增加", "增长", "上升", "提高", "increased", "increase", "up", "rose", "grew", "增幅", "growth"}
@@ -103,11 +108,27 @@ def _key(text):
     return text.strip().rstrip(".。!！?？").strip()
 
 
+def _sentences(prose):
+    for start, text, table in prose:
+        # Mask inline examples and link destinations without shifting positions.
+        masked = re.sub(r"`[^`]*`|(?<=\])\([^()]*\)", lambda m: " " * len(m[0]), text)
+        regions = [(m.start(), m.end()) for m in re.finditer(r"(?<!\\)\|[^|]*?(?=\|)", masked)] if table else []
+        if not regions:
+            edges = [0] + [m.end() for m in re.finditer(r"[。！？!?]|[.](?=\s|$)", masked)]
+            regions = zip(edges, edges[1:] + [len(masked)])
+        for left, right in regions:
+            raw = masked[left:right]
+            phrase = re.sub(r"^(?:\||[-*+] |\d+[.)] )", "", raw).strip()
+            if phrase:
+                pos = start + left + raw.index(phrase)
+                yield phrase, (pos, pos + len(phrase))
+
+
 def parse(markdown):
-    """Return every occurrence, including table-only or unlinked assertions."""
+    """Return mapped assertions, unlinked numerical statements and table-only claims."""
     offset = 0
     fence = None
-    sentences = []
+    prose = []
     rows = []
     issues = set()
     in_table = False
@@ -119,7 +140,7 @@ def parse(markdown):
         start = offset + len(line) - len(line.lstrip())
         offset += len(line)
         text = line.strip()
-        if len(text) > MAX_LINE or len(rows) > MAX_CLAIMS or len(sentences) > MAX_CLAIMS:
+        if len(text) > MAX_LINE or len(rows) > MAX_CLAIMS:
             raise OverflowError
         if fence:
             if re.fullmatch(re.escape(fence[0]) + "{" + str(len(fence)) + ",}", text):
@@ -153,20 +174,7 @@ def parse(markdown):
         in_table = False
         if cells and all(re.fullmatch(r":?-{3,}:?", s) for s in cells):
             continue
-        # Mask inline examples and link destinations without shifting positions.
-        masked = re.sub(r"`[^`]*`|(?<=\])\([^()]*\)", lambda m: " " * len(m[0]), text)
-        regions = [(m.start(), m.end()) for m in re.finditer(r"(?<!\\)\|[^|]*?(?=\|)", masked)] if cells else []
-        if not regions:
-            edges = [0] + [m.end() for m in re.finditer(r"[。！？!?]|[.](?=\s|$)", masked)]
-            regions = list(zip(edges, edges[1:] + [len(masked)]))
-        for left, right in regions:
-            raw = masked[left:right]
-            phrase = re.sub(r"^(?:\||[-*+] |\d+[.)] )", "", raw).strip()
-            if phrase and len(sentences) < MAX_CLAIMS:
-                pos = start + left + raw.index(phrase)
-                sentences.append((phrase, (pos, pos + len(phrase))))
-            elif phrase:
-                raise OverflowError
+        prose.append((start, text, bool(cells)))
     if len(rows) > MAX_CLAIMS:
         raise OverflowError
     if not rows:
@@ -178,8 +186,12 @@ def parse(markdown):
         variants.setdefault(r.key, set()).add((_key(r.claim), r.kind, r.scope, r.calculation))
     result = []
     used = set()
-    for text, span in sentences:
+    for text, span in _sentences(prose):
         matches = groups.get(_key(text), [])
+        if not matches and not re.search(r"\d", text):
+            continue
+        if len(result) >= MAX_CLAIMS:
+            raise OverflowError
         if not matches:
             result.append(Occurrence(text, span, (), "unmapped_occurrence"))
             continue
@@ -254,6 +266,8 @@ def _statement(text):
             if direction and sign != direction:
                 return Statement(PERCENT, result[1], issue="direction_conflict")
             direction = sign
+        if not direction and not result[1].startswith(("+", "-", "−")):
+            return Statement(PERCENT, result[1], issue="direction_unconfirmed")
         return Statement(PERCENT, result[1], direction)
     result, direction = _difference(text)
     return Statement(DIFFERENCE, result[1], direction) if result else None
@@ -301,7 +315,9 @@ def _agree(body, cell):
         number = value(s.claimed)
         if number is None:
             return None
-        if s.direction:
+        if "direction_unconfirmed" in (body.issue, cell.issue):
+            number = abs(number)
+        elif s.direction:
             number = abs(number) * s.direction
         return round(number * scale)
 
@@ -331,6 +347,9 @@ def draft(occurrence, scope):
     arrows = list(
         re.finditer(rf"(?<![A-Za-z\d.,+\-−])({NUMBER})\s*(?:→|->|\bto\b)\s*({NUMBER})(?![\d.%％])", text, re.I)
     )
+    if scope and any(re.search(YEAR, label) for label in (scope.before, scope.after)):
+        # A dated range such as "2010 to 2020" describes scope, not two reported values.
+        arrows = [m for m in arrows if not (re.fullmatch(YEAR, m[1]) and re.fullmatch(YEAR, m[2]))]
     if not matches and len(arrows) == 1 and scope:
         pair = arrows[0]
         for i, key in enumerate(("baseline", "current"), 1):
@@ -353,17 +372,14 @@ def draft(occurrence, scope):
         if all(p in norm(text) for p in periods) and norm(text).find(periods[0]) > norm(text).find(periods[1]):
             reason = "period_conflict"
     for i, key in enumerate(("baseline|基准|基期", "current|本期")):
-        fields = list(
-            re.finditer(
-                rf"(?:{key})\s*[:=：]\s*({NUMBER})\s*([a-zA-Z\u4e00-\u9fff]+)?(?=$|[,，;；\s](?![0-9]))",
-                calculation,
-                re.I,
-            )
-        )
+        fields = list(re.finditer(rf"(?:^|[,，;；])\s*(?:{key})\s*[:=：]", calculation, re.I))
         if len(fields) > 1:
             reason = "ambiguous_inputs"
         if len(fields) == 1:
-            field = fields[0]
+            field = FIELD_VALUE.match(calculation, fields[0].end())
+            if not field:
+                reason = "unit_conflict"
+                continue
             pair = field[1], field[2] or (scope.unit if scope else "")
             if slots[i] and (value(slots[i][0]) != value(pair[0]) or unit(slots[i][1]) != unit(pair[1])):
                 reason = "table_body_conflict"
@@ -390,4 +406,10 @@ def draft(occurrence, scope):
             break
     if scope and any(label and unit(label) != scope.unit for label in (first[1], second[1])):
         reason = "unit_conflict"
+    if any(QUALIFIER.match(text, m.end()) for m in QUANTITY.finditer(text)):
+        reason = "unit_conflict"
+    if any(not re.match(FIELD_END, calculation[m.end() :]) for m in QUANTITY.finditer(calculation)):
+        reason = "unit_conflict"
+    if any(not re.match(FIELD_END, calculation[m.end() :]) for m in RATE.finditer(calculation)):
+        reason = "unsupported_formula"
     return statement, Inputs(first[0], second[0], first[1], second[1]), offsets, reason

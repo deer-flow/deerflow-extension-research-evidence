@@ -21,7 +21,16 @@ from .sources import Batch, Uploads
 from .store import Store
 
 LIFETIME = 300
+LIVE_GRACE = 5
 TERMINAL = {"success", "error", "interrupted", "timeout", "waiting_for_input"}
+
+
+@dataclass
+class Delivery:
+    owner: str
+    request_id: str
+    comparisons: list
+    expiry: asyncio.TimerHandle
 
 
 @dataclass
@@ -34,7 +43,7 @@ class Admission:
     deadline: float = field(default_factory=lambda: time.monotonic() + LIFETIME)
     check: bool = False
     request_id: str | None = None
-    listener: asyncio.Future | None = None
+    listener: asyncio.Event | None = None
     ack: str | None = None
     capture: Capture | None = None
     stopped: TaskInfo | None = None
@@ -46,8 +55,8 @@ class Admission:
     terminal_seen: bool = False
 
     def discard(self):
-        if self.listener and not self.listener.done():
-            self.listener.set_result(None)
+        if self.listener:
+            self.listener.set()
         self.listener = None
         if self.capture:
             self.capture.seal(discard=True)
@@ -60,6 +69,7 @@ class ResearchService:
         self.uploads = Uploads() if controlled_uploads else None
         self.store = Store(directory)
         self.active: dict[str, Admission] = {}
+        self.deliveries: dict[str, Delivery] = {}
         self.ready = False
         self.wake = asyncio.Event()
 
@@ -88,6 +98,8 @@ class ResearchService:
             for entry in self.active.values():
                 entry.discard()
             self.active.clear()
+            for study in tuple(self.deliveries):
+                self.forget_live(study)
             if self.uploads:
                 for batch in tuple(self.uploads.batches.values()):
                     self.uploads.release(batch)
@@ -184,8 +196,10 @@ class ResearchService:
                 ):
                     raise reports.Unconfirmed("report_changed")
             saved = await self.store.call(self.store.save_check, scope, sources, entry.deadline, report, result)
-            if saved and live and entry.listener and not entry.listener.done() and not entry.cancelled:
-                entry.listener.set_result(live)
+            if saved and live and entry.listener and not entry.cancelled:
+                # Keep only the projection. The admission and capture are discarded immediately.
+                expiry = asyncio.get_running_loop().call_later(LIVE_GRACE, self.forget_live, entry.study)
+                self.deliveries[entry.study] = Delivery(batch.owner, entry.request_id, live, expiry)
             return
         except reports.Unconfirmed as exc:
             reason = str(exc)
@@ -196,6 +210,18 @@ class ResearchService:
         except Exception:
             reason = "check_failed"
         await self.store.call(self.store.block_check, entry.study, reason, reason == "check_failed")
+
+    def forget_live(self, study):
+        delivery = self.deliveries.pop(study, None)
+        if delivery:
+            delivery.expiry.cancel()
+
+    def take_live(self, study, owner, request_id):
+        delivery = self.deliveries.get(study)
+        if delivery and (delivery.owner, delivery.request_id) == (owner, request_id):
+            self.forget_live(study)
+            if asyncio.get_running_loop().time() < delivery.expiry.when():
+                return delivery.comparisons
 
     def release_upload(self, entry):
         if self.uploads and isinstance(entry.selection, Batch):
@@ -299,6 +325,11 @@ class ResearchService:
             await self.store.call(self.store.finish, entry.study, "unknown", "failed", {reason})
 
     async def _drain(self):
+        async with asyncio.TaskGroup() as group:
+            await self._poll(group)
+
+    async def _poll(self, group):
+        pending = {}
         next_cleanup = time.monotonic() + 60
         while True:
             with suppress(TimeoutError):
@@ -306,7 +337,12 @@ class ResearchService:
             self.wake.clear()
             if self.uploads:
                 self.uploads.expire()
-            await asyncio.gather(*(self._process(item) for item in tuple(self.active.values())))
+            # One reconciliation per study at a time. A slow reader cannot stall other admissions.
+            for entry in tuple(self.active.values()):
+                if entry.study not in pending:
+                    task = group.create_task(self._process(entry))
+                    pending[entry.study] = task
+                    task.add_done_callback(lambda _, study=entry.study: pending.pop(study))
             if time.monotonic() >= next_cleanup:
                 with suppress(Exception):
                     await self.store.call(self.store.expire)

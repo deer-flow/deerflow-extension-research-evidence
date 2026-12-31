@@ -4,8 +4,9 @@ import hashlib
 from dataclasses import dataclass, field
 
 MAX_REPORT = 128 * 1024
-PAGE_SIZE = 32
+PAGE_SIZE = 2000
 MAX_PAGES = 64
+MAX_EVENTS = 2048
 
 
 class Unconfirmed(ValueError):
@@ -87,9 +88,12 @@ async def read_report(reader, runs, thread, run, state):
             raise Unconfirmed("report_unconfirmed")
     after = None
     answer = None
+    remaining = MAX_EVENTS
     for _ in range(MAX_PAGES):
-        page = await reader.list_run_events(**scope, after_seq=after, limit=PAGE_SIZE)
-        if len(page.items) > PAGE_SIZE:
+        limit = min(PAGE_SIZE, remaining)
+        page = await reader.list_run_events(**scope, after_seq=after, limit=limit)
+        remaining -= len(page.items)
+        if len(page.items) > limit or (page.has_more and not remaining):
             raise Unconfirmed("over_budget")
         for event in page.items:
             if (event.thread_id, event.run_id) != (thread, run) or event.seq <= (after if after is not None else -1):

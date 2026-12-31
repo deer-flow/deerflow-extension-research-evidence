@@ -448,6 +448,7 @@ for (const locale of ["zh-CN", "en-US"]) {
 for (const locale of ["zh-CN", "en-US"]) {
   test(`claim checks and revocable practice in ${locale}`, async (t) => {
     const page = await uploadPage(t, locale);
+    await page.clock.install();
     await page.evaluate(async (locale) => {
       const { default: plugin } = await import("/index.mjs");
       const history = [];
@@ -510,6 +511,16 @@ for (const locale of ["zh-CN", "en-US"]) {
                 check_status: "pending",
                 expires_at: Date.now() / 1000 + 600,
               };
+            if (name === "wait_for_checks") {
+              const count = calls.filter((c) => c.name === name).length;
+              if (count < 3)
+                return {
+                  study_id: "checked",
+                  capture_status: count === 1 ? "pending" : "truncated",
+                  check_status: "pending",
+                  expires_at: Date.now() / 1000 + 600,
+                };
+            }
             if (name === "wait_for_checks" || name === "get_study")
               return {
                 study_id: "checked",
@@ -517,15 +528,26 @@ for (const locale of ["zh-CN", "en-US"]) {
                   name === "wait_for_checks"
                     ? [
                         {
+                          occurrence: [10, 35],
                           inputs: ["10", "8"],
+                          unit: "min",
                           draft: "-40",
                           source: "-20",
                           operation: "percent_change",
                           lines: [5, 5],
                         },
+                        {
+                          occurrence: [40, 64],
+                          inputs: ["10", "8"],
+                          unit: "min",
+                          draft: "4",
+                          source: "2",
+                          operation: "absolute_difference",
+                          lines: [5, 5],
+                        },
                       ]
                     : undefined,
-                capture_status: "complete",
+                capture_status: "truncated",
                 check_status: "completed",
                 checks: {
                   source_match: { matched: 1 },
@@ -570,6 +592,17 @@ for (const locale of ["zh-CN", "en-US"]) {
     await expect(live).toContainText("10 → 8");
     await expect(live).toContainText("-40%");
     await expect(live).toContainText("-20%");
+    await expect(live).toContainText("11–35");
+    await expect(live).toContainText("41–64");
+    await expect(live).toContainText("4 min");
+    await expect(live).toContainText("2 min");
+    await expect(page.locator("#delete")).toBeVisible();
+    assert.equal(
+      await page.evaluate(
+        () => calls.filter((c) => c.name === "list_studies").length,
+      ),
+      3,
+    );
     assert.equal(
       await page.evaluate(
         () =>
@@ -578,6 +611,9 @@ for (const locale of ["zh-CN", "en-US"]) {
       ),
       true,
     );
+    await page.clock.fastForward(61000);
+    await expect(live).toHaveCount(0);
+    await expect(page.locator("#checks dt")).toHaveCount(5);
     await page.locator("#recent").selectOption("checked");
     await expect(live).toHaveCount(0);
     await expect(page.locator("#checks dt")).toHaveCount(5);

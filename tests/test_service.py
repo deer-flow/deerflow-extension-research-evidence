@@ -1483,6 +1483,123 @@ async def test_authorized_foreground_receives_once_and_a_moved_head_invalidates(
     assert stale["check_status"] == "stale" and "findings" not in stale
 
 
+@pytest.mark.parametrize("mode", ["reconnect", "cancel", "delete", "expiry", "stale", "late"])
+async def test_live_delivery_across_polling_gap(uploaded, monkeypatch, mode):
+    h = uploaded
+    payload, view, state = await checking(h)
+    ref = {"study_id": view["study_id"]}
+    body = ref | {"request_id": payload["request_id"]}
+    if mode == "expiry":
+        monkeypatch.setattr("deerflow_extension_research_evidence.service.LIVE_GRACE", 0)
+    if mode != "late":
+        with monkeypatch.context() as m:
+            m.setattr("deerflow_extension_research_evidence.actions.WAIT_SECONDS", 0)
+            assert (await h.actions.wait_for_checks(body, h.ctx))["check_status"] == "pending"
+    await h.stop()
+    summary = await checked(h, view)
+    assert "live_checks" not in summary
+    assert not h.service.active
+    if mode == "reconnect":
+        assert "live_checks" not in await h.actions.wait_for_checks(body | {"request_id": "other"}, h.ctx)
+        with pytest.raises(AgentRunError):
+            await h.actions.wait_for_checks(body, replace(h.ctx, principal=ExtensionPrincipal("bob")))
+        replies = await asyncio.gather(*(h.actions.wait_for_checks(body, h.ctx) for _ in range(2)))
+        [live] = [item for reply in replies for item in reply.get("live_checks", [])]
+        assert live["source"] == "-20"
+    elif mode == "cancel":
+        await h.actions.cancel_study(ref, h.ctx)
+    elif mode == "delete":
+        await h.actions.delete_excerpts(ref, h.ctx)
+    elif mode == "stale":
+        h.runs.get_state.return_value = state | {"checkpoint_id": "moved"}
+    assert "live_checks" not in await h.actions.wait_for_checks(body, h.ctx)
+    assert not h.service.deliveries
+
+
+async def test_reconnect_after_stop_while_reader_busy(uploaded, monkeypatch):
+    h = uploaded
+    payload, view, _ = await checking(h)
+    body = {"study_id": view["study_id"], "request_id": payload["request_id"]}
+    started, release = asyncio.Event(), asyncio.Event()
+    read = h.service.reader.list_run_events
+
+    async def delayed(**kwargs):
+        started.set()
+        await release.wait()
+        return read.return_value
+
+    read.side_effect = delayed
+    wait = asyncio.create_task(h.actions.wait_for_checks(body, h.ctx))
+    async with asyncio.timeout(3):
+        while not h.service.active["thread"].listener:
+            await asyncio.sleep(0)
+        await h.stop()
+        await started.wait()
+        wait.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait
+        with monkeypatch.context() as m:
+            m.setattr("deerflow_extension_research_evidence.actions.WAIT_SECONDS", 0)
+            assert (await h.actions.wait_for_checks(body, h.ctx))["capture_status"] == "complete"
+        store = h.service.store
+        await store.call(store.reap, {view["study_id"]}, 300)
+        assert h.rows("SELECT status FROM check_jobs") == [("pending",)]
+
+        # A separate study admitted during this check still gets polled.
+        other = Host(store.directory)
+        other.runs.create_thread.return_value = "other"
+        other.runs.start.return_value = replace(RUN, thread_id="other")
+        polled = asyncio.Event()
+
+        async def status(**kwargs):
+            polled.set()
+            return other.runs.start.return_value
+
+        other.runs.get.side_effect = status
+        await h.actions.start_study(PAYLOAD, other.ctx)
+        await polled.wait()
+        assert read.await_count == 1
+        release.set()
+        assert (await h.actions.wait_for_checks(body, h.ctx))["live_checks"][0]["source"] == "-20"
+
+
+async def test_reap_recovers_orphaned_pending_check(uploaded, monkeypatch):
+    h = uploaded
+    _, view, _ = await checking(h)
+    store = h.service.store
+
+    def fail(*args):
+        raise sqlite3.OperationalError
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "save_check", fail)
+        m.setattr(store, "block_check", fail)
+        await h.stop()
+        async with asyncio.timeout(3):
+            while h.service.active:
+                await asyncio.sleep(0.01)
+    assert h.rows("SELECT status FROM check_jobs") == [("pending",)]
+    await store.call(store.reap, set(), 300)
+    result = await checked(h, view)
+    assert result["capture_status"] == "complete" and result["check_status"] == "failed"
+    assert result["check_reasons"] == ["check_failed"]
+
+
+@pytest.mark.parametrize("status", ["conflict", "truncated", "incomplete"])
+async def test_delete_retained_checks_for_finished_capture(uploaded, status):
+    h = uploaded
+    _, view, _ = await checking(h)
+    await h.stop()
+    assert (await checked(h, view))["check_status"] == "completed"
+    store = h.service.store
+    await store.call(store.db.execute, "UPDATE studies SET capture_status=?", (status,))
+    ref = {"study_id": view["study_id"]}
+    with pytest.raises(AgentRunError):
+        await h.actions.delete_excerpts(ref, replace(h.ctx, principal=ExtensionPrincipal("bob")))
+    assert (await h.actions.delete_excerpts(ref, h.ctx))["capture_status"] == "deleted"
+    assert not h.rows("SELECT * FROM claim_checks") and not h.rows("SELECT * FROM check_jobs")
+
+
 async def test_migrate_completed_b2_without_manufacturing_checks(uploaded):
     h = uploaded
     _, view, _, req, source = await admitted(h)

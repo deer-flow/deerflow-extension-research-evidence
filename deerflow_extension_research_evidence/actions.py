@@ -13,6 +13,8 @@ from .service import TERMINAL, Admission
 from .sources import identifier, require
 from .store import unavailable
 
+WAIT_SECONDS = 8
+
 
 class Actions:
     def __init__(self, service):
@@ -48,6 +50,7 @@ class Actions:
     async def delete_excerpts(self, payload, ctx):
         owner, _ = self.session(ctx, local=True)
         view = await self.store.call(self.store.delete_excerpts, owner, self._study(payload))
+        self.service.forget_live(view["study_id"])
         return self._local_view(view)
 
     @staticmethod
@@ -78,6 +81,8 @@ class Actions:
                     except reports.Unconfirmed:
                         pass
                     view = await self.store.call(self.store.checked_view, owner, view["study_id"], head)
+                    if view.get("check_status") == "stale":
+                        self.service.forget_live(view["study_id"])
             except AgentRunError as error:
                 if error.status_code in (408, 429) or error.status_code >= 500:
                     raise
@@ -95,6 +100,7 @@ class Actions:
         owner, runs = self.session(ctx, local=True)
         # The writer checks ownership, seals capture and returns the latest binding atomically.
         view = await self.store.call(self.store.cancel, owner, self._study(payload))
+        self.service.forget_live(view["study_id"])
         entry = self.service.active.get(view["thread_id"])
         if entry and entry.study != view["study_id"]:
             entry = None
@@ -140,40 +146,35 @@ class Actions:
         return self.service.uploads, owner
 
     async def wait_for_checks(self, payload, ctx):
-        """Join a live study before lead stop. No late subscription, cache or replay."""
+        """Only a pre-stop subscription can collect a result across polling timeouts."""
         _, owner = self._uploads(ctx)
         require(set(payload) == {"study_id", "request_id"})
         study = identifier(payload["study_id"])
         original = identifier(payload["request_id"])
         ref = {"study_id": study}
         view = await self.get_study(ref, ctx)
+        if not self.service.claim_checks or ctx.settings.get("claim_checks") is not True:
+            return view
         entry = self.service.active.get(view["thread_id"])
-        if (
-            not self.service.claim_checks
-            or ctx.settings.get("claim_checks") is not True
-            or not entry
-            or not entry.check
-            or entry.study != study
-            or entry.selection.owner != owner
-            or entry.request_id != original
-            or not entry.ack
-            or entry.stopped
-            or entry.cancelled
-            or entry.listener
-        ):
-            return view
-        future = entry.listener = asyncio.get_running_loop().create_future()
-        try:
-            async with asyncio.timeout(8):
-                live = await future
-        except TimeoutError:
-            return view
-        finally:
-            if entry.listener is future:
-                entry.listener = None
-        view = await self.get_study(ref, ctx)
-        if live and not entry.cancelled and view.get("check_status") in ("completed", "partial"):
-            view["live_checks"] = live
+        if entry and entry.study == study:
+            if not entry.check or not entry.ack or entry.cancelled:
+                return view
+            if entry.selection.owner != owner or entry.request_id != original:
+                return view
+            if entry.listener is None:
+                if entry.stopped:
+                    return view
+                entry.listener = asyncio.Event()
+            try:
+                async with asyncio.timeout(WAIT_SECONDS):
+                    await entry.listener.wait()
+            except TimeoutError:
+                return view
+            view = await self.get_study(ref, ctx)
+        if view.get("check_status") in ("completed", "partial"):
+            live = self.service.take_live(study, owner, original)
+            if live:
+                view["live_checks"] = live
         return view
 
     async def _review(self, action, payload, ctx):

@@ -267,9 +267,9 @@ function mount(root, context) {
     get("#cancel").textContent = retry
       ? t("Retry stopping run", "重试停止运行")
       : t("Cancel research", "取消研究");
-    get("#delete").hidden = !["complete", "partial"].includes(
-      data.capture_status,
-    );
+    get("#delete").hidden =
+      !["complete", "partial"].includes(data.capture_status) &&
+      !(data.check_status && data.capture_status !== "pending");
     get("#confirm").hidden = true;
     get("#refresh").hidden = !retry;
     busy = running;
@@ -288,7 +288,9 @@ function mount(root, context) {
       }
       const data = await context.callBackend(name, body);
       if (!live() || current !== revision) return;
-      const changed = study?.capture_status !== data.capture_status;
+      const changed =
+        study?.study_id !== data.study_id ||
+        study?.capture_status !== data.capture_status;
       show(data);
       if (
         data.capture_status === "pending" ||
@@ -299,7 +301,7 @@ function mount(root, context) {
           refresh,
           name === "start_study" && body.claim_checks ? 0 : 1200,
         );
-      if (changed || name !== "get_study") loadRecent();
+      if (changed) loadRecent();
       if (name === "start_study") {
         liveRequest = body.claim_checks ? body.request_id : undefined;
         request = undefined;
@@ -343,11 +345,7 @@ function mount(root, context) {
     }
   }
   function refresh() {
-    if (
-      liveRequest &&
-      study.check_status === "pending" &&
-      study.capture_status === "pending"
-    ) {
+    if (liveRequest && study.check_status === "pending") {
       return action("wait_for_checks", {
         study_id: study.study_id,
         request_id: liveRequest,

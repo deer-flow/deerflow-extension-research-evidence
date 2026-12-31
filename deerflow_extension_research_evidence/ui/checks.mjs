@@ -29,6 +29,13 @@ export function showChecks(root, data, t) {
     baseline_miscopied: t("Baseline differs", "基准值抄录不符"),
     source_disagrees: t("Result disagrees with source", "与原文复算结果不符"),
     calculation_error: t("Draft arithmetic error", "稿内计算错误"),
+    counterevidence_conflict: t(
+      "Counterevidence has different inputs",
+      "反驳证据的输入值不同",
+    ),
+    direction_unconfirmed: t("Change direction unclear", "变化方向不明确"),
+    direction_conflict: t("Conflicting change directions", "变化方向不一致"),
+    check_failed: t("Check failed", "核验失败"),
     missing_table: t("No candidate table", "没有候选对照表"),
     unmapped_occurrence: t("Unmapped statement", "存在未映射陈述"),
     ambiguous_source: t("Several possible sources", "原文候选不唯一"),
@@ -94,7 +101,13 @@ export function showChecks(root, data, t) {
   if (data.live_checks?.length) {
     const list = element("ol", "");
     for (const item of data.live_checks) {
-      const suffix = item.operation === "percent_change" ? "%" : "";
+      const [start, end] = item.occurrence;
+      const position = t(
+        `Report characters ${start + 1}–${end}`,
+        `报告第 ${start + 1}–${end} 个字符`,
+      );
+      const suffix =
+        item.operation === "percent_change" ? "%" : ` ${item.unit}`;
       const draft = item.draft == null ? "—" : item.draft + suffix;
       const operands = item.inputs.join(" → ");
       const lines = [...new Set(item.lines)].join(", ");
@@ -102,7 +115,7 @@ export function showChecks(root, data, t) {
       list.append(
         element(
           "li",
-          `${title} ${lines} · ${operands} · ${names.draft_arithmetic} ${draft} · ${names.source_arithmetic} ${item.source}${suffix}`,
+          `${position} · ${title} ${lines} · ${operands} ${item.unit} · ${names.draft_arithmetic} ${draft} · ${names.source_arithmetic} ${item.source}${suffix}`,
         ),
       );
     }
